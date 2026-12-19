@@ -3491,5 +3491,160 @@ class TestQuotaAutoRefreshAndModal(unittest.TestCase):
         self.assertIn("d.purpose", gateway.MY_QUOTA_HTML)
 
 
+class TestFixedDomainConnectorAndProbe(unittest.TestCase):
+    """验证自有固定域名连接口、SSRF/fake-ip 校验、Tunnel 托管参数脱敏与连通性探测。"""
+
+    def setUp(self):
+        self._orig_quota_data = dict(gateway.quota_store._DATA)
+        self._orig_quota_loaded = gateway.quota_store._LOADED
+        self._orig_qfile = os.environ.get("GATEWAY_QUOTA_FILE")
+        self._orig_named_log = gateway.NAMED_LOG_FILE
+        os.environ["GATEWAY_QUOTA_FILE"] = str(_tmp_path("ut-fixed-domain-quotas.json"))
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._LOADED = True
+        gateway.NAMED_LOG_FILE = _tmp_path("ut-named-gw.log")
+
+    def tearDown(self):
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._DATA.update(self._orig_quota_data)
+        gateway.quota_store._LOADED = self._orig_quota_loaded
+        gateway.NAMED_LOG_FILE = self._orig_named_log
+        if self._orig_qfile is not None:
+            os.environ["GATEWAY_QUOTA_FILE"] = self._orig_qfile
+        else:
+            os.environ.pop("GATEWAY_QUOTA_FILE", None)
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        gateway._ADMIN_SESSIONS["ut-fd-admin"] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, "ut-fd-admin", domain="admin.example.com")
+        return cli
+
+    def test_fixed_domain_url_validation_and_fake_ip(self):
+        import socket
+
+        self.assertEqual(
+            gateway._validate_fixed_domain_url("api.example.invalid/v1/"),
+            "https://api.example.invalid",
+        )
+        self.assertEqual(
+            gateway._validate_fixed_domain_url("https://api.example.invalid/portal-abc/v1/models"),
+            "https://api.example.invalid",
+        )
+        for bad in (
+            "http://127.0.0.1:3001",
+            "http://localhost:3001",
+            "http://169.254.169.254/latest",
+            "http://198.18.0.71",
+        ):
+            with self.assertRaises(ValueError):
+                gateway._validate_fixed_domain_url(bad)
+
+        orig_getaddr = socket.getaddrinfo
+        try:
+            socket.getaddrinfo = lambda h, p, *a, **k: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.71", p))
+            ]
+            self.assertEqual(
+                gateway._validate_fixed_domain_url("https://my-api.customdomain.org/v1"),
+                "https://my-api.customdomain.org",
+            )
+        finally:
+            socket.getaddrinfo = orig_getaddr
+
+    def test_fixed_domain_connect_auto_test_and_disconnect(self):
+        adm = self._admin_client()
+
+        r_ping = adm.get("/__gateway/ping")
+        self.assertEqual(r_ping.status_code, 200)
+        self.assertEqual(r_ping.json()["service"], "egg-relay-gateway")
+        self.assertEqual(r_ping.json()["probe_id"], gateway._PROBE_NONCE)
+
+        orig_async_client = gateway.httpx.AsyncClient
+
+        class _ProbeClient:
+            def __init__(self, *args, **kwargs):
+                self._inner = orig_async_client(
+                    transport=gateway.httpx.ASGITransport(app=gateway.app),
+                    base_url="https://api.example.invalid",
+                )
+
+            async def __aenter__(self):
+                await self._inner.__aenter__()
+                return self
+
+            async def __aexit__(self, *args):
+                return await self._inner.__aexit__(*args)
+
+            async def get(self, url, headers=None, **kwargs):
+                path = url.split("://", 1)[1].split("/", 1)[1]
+                return await self._inner.get("/" + path, headers=headers)
+
+        gateway.httpx.AsyncClient = _ProbeClient
+        try:
+            r_conn = adm.post(
+                "/__gateway/fixed-domain/connect",
+                json={"url": "api.example.invalid/v1", "mode": "external", "auto_test": True},
+            )
+            self.assertEqual(r_conn.status_code, 200)
+            data = r_conn.json()
+            self.assertEqual(data["url"], "https://api.example.invalid")
+            self.assertEqual(data["api_url"], "https://api.example.invalid/v1")
+            self.assertTrue(data["last_check"]["ok"])
+            self.assertTrue(data["last_check"]["matched_self"])
+            self.assertEqual(data["last_check"]["via"], "ping")
+
+            # slug 接口一并返回 fixed_domain_url 供复制弹窗读取
+            r_slug = adm.get("/__gateway/slug")
+            self.assertEqual(r_slug.status_code, 200)
+            self.assertEqual(r_slug.json()["fixed_domain_url"], "https://api.example.invalid/v1")
+
+            # 测试 cf_tunnel token 脱敏存储
+            orig_start = gateway._start_named_tunnel
+            orig_wait = gateway._wait_named_tunnel
+            gateway._start_named_tunnel = lambda tok, proto="auto": (True, "")
+            gateway._wait_named_tunnel = lambda timeout=12.0: {"registered": True, "connections": 4, "protocol": "quic", "last_error": ""}
+            try:
+                r_cf = adm.post(
+                    "/__gateway/fixed-domain/connect",
+                    json={
+                        "url": "https://cf.example.invalid",
+                        "mode": "cf_tunnel",
+                        "tunnel_token": "eyJhSecretTunnelToken123456",
+                        "auto_test": True,
+                    },
+                )
+                self.assertEqual(r_cf.status_code, 200)
+                cf_data = r_cf.json()
+                self.assertTrue(cf_data["has_tunnel_token"])
+                self.assertNotIn("eyJhSecretTunnelToken123456", json.dumps(cf_data))
+                self.assertNotIn("eyJhSecretTunnelToken123456", gateway.build_diagnostic_report())
+            finally:
+                gateway._start_named_tunnel = orig_start
+                gateway._wait_named_tunnel = orig_wait
+
+            r_test = adm.post("/__gateway/fixed-domain/test", json={})
+            self.assertEqual(r_test.status_code, 200)
+            self.assertTrue(r_test.json()["check"]["ok"])
+
+            r_disc = adm.post("/__gateway/fixed-domain/disconnect")
+            self.assertEqual(r_disc.status_code, 200)
+            self.assertEqual(r_disc.json()["url"], "")
+            self.assertFalse(r_disc.json()["has_tunnel_token"])
+        finally:
+            gateway.httpx.AsyncClient = orig_async_client
+
+        html = gateway.admin_ui.ADMIN_HTML
+        for marker in (
+            'id="fixed-domain-box"',
+            'id="btn-fd-connect"',
+            'id="btn-fd-test"',
+            'id="fd-mode"',
+            'id="fd-token"',
+            "连接并测试连通性",
+        ):
+            self.assertIn(marker, html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

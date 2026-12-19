@@ -279,6 +279,64 @@ def _refresh_slot_if_due(
     return dirty, next_ts
 
 
+def _default_fixed_domain() -> dict[str, Any]:
+    return {
+        "url": "",
+        "mode": "external",
+        "tunnel_token": "",
+        "protocol": "auto",
+        "connected_at": 0,
+        "last_check": None,
+    }
+
+
+def _normalize_fixed_domain(raw: object) -> dict[str, Any]:
+    base = _default_fixed_domain()
+    if not isinstance(raw, dict):
+        return base
+    base["url"] = str(raw.get("url") or "").strip().rstrip("/")
+    mode = str(raw.get("mode") or "").strip().lower()
+    base["mode"] = mode if mode in ("external", "cf_tunnel") else "external"
+    base["tunnel_token"] = str(raw.get("tunnel_token") or "").strip()
+    proto = str(raw.get("protocol") or "").strip().lower()
+    base["protocol"] = proto if proto in ("auto", "quic", "http2") else "auto"
+    try:
+        base["connected_at"] = int(raw.get("connected_at") or 0)
+    except (TypeError, ValueError):
+        base["connected_at"] = 0
+    lc = raw.get("last_check")
+    base["last_check"] = dict(lc) if isinstance(lc, dict) else None
+    return base
+
+
+def _mask_secret_token(tok: str) -> str:
+    s = (tok or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 10:
+        return s[:2] + "****"
+    return s[:4] + "****" + s[-4:]
+
+
+def _format_fixed_domain(cfg_fd: dict[str, Any], *, include_secret: bool = False) -> dict[str, Any]:
+    norm = _normalize_fixed_domain(cfg_fd)
+    url = norm["url"]
+    tok = norm["tunnel_token"]
+    out: dict[str, Any] = {
+        "url": url,
+        "api_url": f"{url}/v1" if url else "",
+        "mode": norm["mode"],
+        "protocol": norm["protocol"],
+        "has_tunnel_token": bool(tok),
+        "tunnel_token_masked": _mask_secret_token(tok),
+        "connected_at": norm["connected_at"],
+        "last_check": dict(norm["last_check"]) if isinstance(norm["last_check"], dict) else None,
+    }
+    if include_secret:
+        out["tunnel_token"] = tok
+    return out
+
+
 def _config() -> dict[str, Any]:
     cfg = _DATA.get(_CONFIG_KEY)
     if not isinstance(cfg, dict):
@@ -288,6 +346,7 @@ def _config() -> dict[str, Any]:
             "key_rate_defaults": _default_key_rate_defaults(),
             "instabox_scheduler": _default_instabox_scheduler(),
             "quota_refresh": _default_quota_refresh(),
+            "fixed_domain": _default_fixed_domain(),
             "updated_at": 0,
         }
         _DATA[_CONFIG_KEY] = cfg
@@ -296,6 +355,7 @@ def _config() -> dict[str, Any]:
     cfg["key_rate_defaults"] = _normalize_key_rate_defaults(cfg.get("key_rate_defaults"))
     cfg["instabox_scheduler"] = _normalize_instabox_scheduler(cfg.get("instabox_scheduler"))
     cfg["quota_refresh"] = _normalize_quota_refresh(cfg.get("quota_refresh"))
+    cfg["fixed_domain"] = _normalize_fixed_domain(cfg.get("fixed_domain"))
     return cfg
 
 
@@ -361,6 +421,7 @@ def load() -> int:
                         "key_rate_defaults": _normalize_key_rate_defaults(item.get("key_rate_defaults")),
                         "instabox_scheduler": _normalize_instabox_scheduler(item.get("instabox_scheduler")),
                         "quota_refresh": _normalize_quota_refresh(item.get("quota_refresh")),
+                        "fixed_domain": _normalize_fixed_domain(item.get("fixed_domain")),
                         "updated_at": item.get("updated_at") or 0,
                     }
                 continue
@@ -421,6 +482,67 @@ def get_instabox_scheduler_raw() -> dict[str, Any]:
     with _LOCK:
         cfg = _config()
         return dict(cfg["instabox_scheduler"])
+
+
+def get_fixed_domain(*, include_secret: bool = False) -> dict[str, Any]:
+    """读取已绑定的自有固定域名配置。"""
+    with _LOCK:
+        cfg = _config()
+        return _format_fixed_domain(cfg["fixed_domain"], include_secret=include_secret)
+
+
+def set_fixed_domain(patch: dict[str, Any]) -> dict[str, Any]:
+    """保存自有固定域名连接配置（url / mode / tunnel_token / protocol / last_check）。"""
+    with _LOCK:
+        cfg = _config()
+        cur = dict(cfg["fixed_domain"])
+        if "url" in patch and patch["url"] is not None:
+            cur["url"] = str(patch["url"]).strip().rstrip("/")
+        if "mode" in patch and patch["mode"] is not None:
+            m = str(patch["mode"]).strip().lower()
+            if m in ("external", "cf_tunnel"):
+                cur["mode"] = m
+        if "protocol" in patch and patch["protocol"] is not None:
+            p = str(patch["protocol"]).strip().lower()
+            if p in ("auto", "quic", "http2"):
+                cur["protocol"] = p
+        if patch.get("clear_token"):
+            cur["tunnel_token"] = ""
+        elif "tunnel_token" in patch and patch["tunnel_token"] is not None:
+            raw_tok = str(patch["tunnel_token"]).strip()
+            if raw_tok and "*" not in raw_tok:
+                cur["tunnel_token"] = raw_tok
+        if "connected_at" in patch and patch["connected_at"] is not None:
+            cur["connected_at"] = int(patch["connected_at"])
+        if "last_check" in patch:
+            cur["last_check"] = dict(patch["last_check"]) if isinstance(patch["last_check"], dict) else None
+        norm = _normalize_fixed_domain(cur)
+        cfg["fixed_domain"] = norm
+        cfg["updated_at"] = time.time()
+        _persist()
+        return _format_fixed_domain(norm, include_secret=False)
+
+
+def clear_fixed_domain() -> dict[str, Any]:
+    """清除已绑定的自有固定域名配置。"""
+    with _LOCK:
+        cfg = _config()
+        cfg["fixed_domain"] = _default_fixed_domain()
+        cfg["updated_at"] = time.time()
+        _persist()
+        return _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
+
+
+def update_fixed_domain_check(check_result: dict[str, Any]) -> dict[str, Any]:
+    """仅更新最近一次固定域名连通性检测结果。"""
+    with _LOCK:
+        cfg = _config()
+        cur = dict(cfg["fixed_domain"])
+        cur["last_check"] = dict(check_result) if isinstance(check_result, dict) else None
+        cfg["fixed_domain"] = _normalize_fixed_domain(cur)
+        cfg["updated_at"] = time.time()
+        _persist()
+        return _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
 
 
 def set_instabox_scheduler(patch: dict[str, Any]) -> dict[str, Any]:

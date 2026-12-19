@@ -48,7 +48,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -210,6 +210,21 @@ _QUICK_URL_RE = re.compile(
     r"https://(?!(?:api|www|update)\.trycloudflare\.com)[a-z0-9-]+\.trycloudflare\.com"
 )
 _QUICK_PROC: subprocess.Popen[bytes] | None = None
+NAMED_LOG_FILE = Path(
+    os.getenv("GATEWAY_NAMED_LOG_FILE", str(_REPO_ROOT / "cloudflared" / "named-gw.log"))
+)
+_NAMED_PROC: subprocess.Popen[bytes] | None = None
+_ACTIVE_NAMED_PROTOCOL: str = ""
+_PROBE_NONCE = secrets.token_hex(8)
+_FIXED_RESERVED_HOSTS = {
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+}
+_FIXED_RESERVED_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain", ".home.arpa")
+_FIXED_FAKE_IP_NETS = (ipaddress.ip_network("198.18.0.0/15"),)
 
 _HOP = {
     "host", "content-length", "connection", "keep-alive", "transfer-encoding",
@@ -298,6 +313,18 @@ async def _startup() -> None:
     _admin_portal_token()
     if _TOKEN_SWEEP_TASK is None or _TOKEN_SWEEP_TASK.done():
         _TOKEN_SWEEP_TASK = asyncio.create_task(_token_expiry_sweep_loop())
+    try:
+        fd_cfg = quota_store.get_fixed_domain(include_secret=True)
+        if fd_cfg.get("mode") == "cf_tunnel" and fd_cfg.get("tunnel_token") and fd_cfg.get("url"):
+            asyncio.create_task(
+                asyncio.to_thread(
+                    _start_named_tunnel,
+                    str(fd_cfg["tunnel_token"]),
+                    str(fd_cfg.get("protocol") or "auto"),
+                )
+            )
+    except Exception:
+        pass
 
 
 @app.on_event("shutdown")
@@ -312,6 +339,7 @@ async def _shutdown() -> None:
     log_store.save(force=True)
     _stop_instabox_scheduler()
     _stop_quick_tunnels()
+    _stop_named_tunnels()
     if _client is not None:
         await _client.aclose()
 
@@ -435,7 +463,7 @@ def _quick_guard(
         return None
     if normalized.startswith("portal-"):
         return None
-    if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
+    if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota", "__gateway/ping"):
         return _slug_reject("该地址只提供 /v1 API 服务。")
     return None
 
@@ -1596,6 +1624,15 @@ async def slug_admin_page(request: Request) -> Response:
     return HTMLResponse(SLUG_ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/__gateway/ping", include_in_schema=False)
+async def gateway_ping() -> Response:
+    """轻量连通性自检探针（不包含敏感信息），供固定域名连接后自动校验端到端链路。"""
+    return JSONResponse(
+        {"ok": True, "service": "egg-relay-gateway", "probe_id": _PROBE_NONCE},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/__gateway/slug")
 async def slug_get(request: Request) -> Response:
     deny = _require_admin_api(request)
@@ -1610,12 +1647,14 @@ async def slug_get(request: Request) -> Response:
         if cur and DOMAIN_SUFFIX and DOMAIN_SUFFIX != ".example.com"
         else ""
     )
+    fd_cfg = quota_store.get_fixed_domain()
     return JSONResponse(
         {
             "success": True,
             "slug": cur,
             "domain_suffix": DOMAIN_SUFFIX,
             "url": fixed_url,
+            "fixed_domain_url": fd_cfg.get("api_url") or "",
         }
     )
 
@@ -1641,6 +1680,93 @@ async def slug_set(request: Request) -> Response:
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"success": False, "message": f"写入失败: {exc}"}, status_code=500)
     return JSONResponse({"success": True, "slug": slug})
+
+
+def _strip_fixed_domain_url(raw_url: str) -> str:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw.lstrip("/")
+    parsed = urlsplit(raw)
+    path = (parsed.path or "").rstrip("/")
+    for suf in ("/v1/chat/completions", "/v1/models", "/v1"):
+        if path.lower().endswith(suf):
+            path = path[: -len(suf)].rstrip("/")
+            break
+    segs = [s for s in path.split("/") if s]
+    if segs and segs[0].startswith("portal-"):
+        segs = segs[1:]
+    clean_path = ("/" + "/".join(segs)) if segs else ""
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc, clean_path, "", "")).rstrip("/")
+
+
+def _validate_fixed_domain_url(raw_url: str) -> str:
+    """规范化并校验固定域名 URL（允许公网域名与 TUN fake-ip 198.18.0.0/15，阻止内网/保留/本机 SSRF）。"""
+    normalized = _strip_fixed_domain_url(raw_url)
+    if not normalized:
+        raise ValueError("请输入固定域名或访问地址（例如 https://api.你的域名.com）")
+    parsed = urlsplit(normalized)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("固定域名仅支持 https:// 或 http:// 协议")
+    if not parsed.hostname:
+        raise ValueError("固定域名缺少有效主机名")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("固定域名地址禁止包含用户名或密码")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("固定域名端口格式无效") from exc
+
+    if os.getenv("GATEWAY_FIXED_DOMAIN_ALLOW_PRIVATE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return normalized
+
+    host = parsed.hostname.strip().rstrip(".").lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].lower()
+    if host in _FIXED_RESERVED_HOSTS or host.endswith(_FIXED_RESERVED_SUFFIXES):
+        raise ValueError(f"固定域名不能使用本机或内网保留域名: {host}")
+    if host == "invalid" or host.endswith(".invalid"):
+        return normalized
+
+    def _blocked_real_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        )
+
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if _blocked_real_ip(literal_ip):
+            raise ValueError(f"固定域名请填写公网域名或有效入口，不能直接填内网/保留 IP: {host}")
+        return normalized
+
+    try:
+        infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return normalized
+
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        addr = str(sockaddr[0]) if isinstance(sockaddr, tuple) and sockaddr else ""
+        if not addr:
+            continue
+        try:
+            resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+        except ValueError:
+            continue
+        if any(resolved_ip.version == net.version and resolved_ip in net for net in _FIXED_FAKE_IP_NETS):
+            continue
+        if _blocked_real_ip(resolved_ip):
+            raise ValueError(f"固定域名解析到内网或保留 IP 地址: {host} -> {resolved_ip}")
+    return normalized
 
 
 # ------------------------------------------------------------------ 临时域名（quick tunnel）
@@ -2387,6 +2513,384 @@ def _sync_cf_worker_kv(url: str) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001
         _CF_LAST_KV_MSG = f"同步 CF KV 异常: {str(exc)[:120]}"
         return False, _CF_LAST_KV_MSG
+
+
+def _stop_named_tunnels() -> None:
+    global _NAMED_PROC, _ACTIVE_NAMED_PROTOCOL
+    if _NAMED_PROC is not None:
+        _terminate_proc(_NAMED_PROC)
+        _NAMED_PROC = None
+    _ACTIVE_NAMED_PROTOCOL = ""
+
+
+def _start_named_tunnel(token: str, protocol: str | None = None) -> tuple[bool, str]:
+    """用 TUNNEL_TOKEN 环境变量后台启动 Cloudflare Named Tunnel（命令行不暴露密钥）。"""
+    global _NAMED_PROC, _ACTIVE_NAMED_PROTOCOL
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return False, "请提供有效的 Cloudflare Tunnel Token。"
+    exe = _resolve_cloudflared_exe()
+    if not exe:
+        return False, "未检测到 cloudflared 可执行文件，无法托管启动 Cloudflare Tunnel。"
+    _stop_named_tunnels()
+    proto_raw = (protocol or "").strip().lower()
+    proto = proto_raw if proto_raw in _VALID_CLOUDFLARED_PROTOCOLS else _cloudflared_protocol()
+
+    cf_proxy = _cloudflared_proxy()
+    env = os.environ.copy()
+    if cf_proxy == "inherit":
+        pass
+    elif cf_proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[key] = cf_proxy
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
+    else:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(key, None)
+        env["NO_PROXY"] = "*"
+    env["TUNNEL_TOKEN"] = clean_tok
+
+    stderr_log = _quick_stderr_log_path(NAMED_LOG_FILE)
+    try:
+        NAMED_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        NAMED_LOG_FILE.write_text("", encoding="utf-8")
+        stderr_log.write_text("", encoding="utf-8")
+    except Exception:
+        pass
+    stderr_fh = None
+    with contextlib.suppress(Exception):
+        stderr_fh = stderr_log.open("wb")
+
+    popen_kwargs: dict[str, Any] = {
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": stderr_fh if stderr_fh is not None else subprocess.DEVNULL,
+    }
+    exe_path = Path(exe)
+    if exe_path.parent.is_dir():
+        popen_kwargs["cwd"] = str(exe_path.parent)
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        _NAMED_PROC = subprocess.Popen(
+            [
+                exe,
+                "tunnel",
+                "--no-autoupdate",
+                "--edge-ip-version", "4",
+                "--protocol", proto,
+                "--logfile", str(NAMED_LOG_FILE),
+                "run",
+            ],
+            **popen_kwargs,
+        )
+        _ACTIVE_NAMED_PROTOCOL = proto
+    except OSError as exc:
+        _NAMED_PROC = None
+        return False, f"启动 Named Tunnel 失败: {exc}"
+    finally:
+        if stderr_fh is not None:
+            with contextlib.suppress(Exception):
+                stderr_fh.close()
+    return True, ""
+
+
+def _wait_named_tunnel(timeout: float = 12.0) -> dict[str, Any]:
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        info = _inspect_quick_log(NAMED_LOG_FILE)
+        if info["registered"]:
+            return info
+        if _NAMED_PROC is not None and _NAMED_PROC.poll() is not None:
+            _sync_quick_stderr_to_log(NAMED_LOG_FILE)
+            return _inspect_quick_log(NAMED_LOG_FILE)
+        if time.time() >= deadline:
+            _sync_quick_stderr_to_log(NAMED_LOG_FILE)
+            return _inspect_quick_log(NAMED_LOG_FILE)
+        time.sleep(min(0.4, max(0.01, deadline - time.time())))
+
+
+def _classify_probe_exception(exc: Exception) -> tuple[str, str]:
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    if any(k in low for k in ("getaddrinfo", "nodename", "name or service not known", "no such host", "temporary failure in name resolution")):
+        return f"域名解析失败: {msg}", "请检查域名 DNS A/CNAME 记录或 Cloudflare 代理（橙云）是否已生效。"
+    if any(k in low for k in ("ssl", "tls", "certificate", "handshake")):
+        return f"HTTPS/TLS 握手失败: {msg}", "请确认 SSL 证书已签发（Cloudflare SSL 模式建议设为 Full，或暂时关闭强制重定向确认）。"
+    if isinstance(exc, httpx.TimeoutException) or "timed out" in low or "timeout" in low:
+        return f"连接固定域名超时: {msg}", "请检查目标域名是否可从当前网络访问、代理分流或防火墙端口放行情况。"
+    if "connection refused" in low or "connecterror" in type(exc).__name__.lower():
+        return f"连接被拒绝或不可达: {msg}", "请确认隧道 / Nginx / Caddy / FRP 正在运行且指向本机 127.0.0.1:3001。"
+    return f"探测请求异常: {msg or type(exc).__name__}", "请检查固定域名配置与网络连通性。"
+
+
+async def _probe_fixed_domain(base_url: str) -> dict[str, Any]:
+    """向固定域名发起端到端连通性检测，验证 DNS/TLS/反向代理与网关可达性。"""
+    clean = base_url.rstrip("/")
+    ping_url = f"{clean}/__gateway/ping"
+    t0 = time.perf_counter()
+    checked_at = int(time.time())
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=6.0, read=8.0, write=8.0, pool=6.0),
+            follow_redirects=False,
+        ) as cli:
+            r = await cli.get(ping_url, headers={"Accept": "application/json"})
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and data.get("service") == "egg-relay-gateway":
+                    matched_self = data.get("probe_id") == _PROBE_NONCE
+                    return {
+                        "ok": True,
+                        "reachable": True,
+                        "matched_self": matched_self,
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "tested_url": ping_url,
+                        "via": "ping",
+                        "error": "",
+                        "hint": (
+                            "端到端已连通且精确命中当前 Egg Relay 网关实例。"
+                            if matched_self
+                            else "已连通 Egg Relay 网关响应（可能经过外部节点/缓存）。"
+                        ),
+                        "checked_at": checked_at,
+                    }
+                return {
+                    "ok": False,
+                    "reachable": True,
+                    "matched_self": False,
+                    "status_code": 200,
+                    "latency_ms": latency_ms,
+                    "tested_url": ping_url,
+                    "via": "ping",
+                    "error": "目标域名返回 HTTP 200，但响应内容不是 Egg Relay 网关",
+                    "hint": "请检查域名反代或 Cloudflare Tunnel Public Hostname 是否正确指向 http://127.0.0.1:3001。",
+                    "checked_at": checked_at,
+                }
+
+            if r.status_code in (301, 302, 307, 308):
+                loc = r.headers.get("location") or ""
+                return {
+                    "ok": False,
+                    "reachable": True,
+                    "matched_self": False,
+                    "status_code": r.status_code,
+                    "latency_ms": latency_ms,
+                    "tested_url": ping_url,
+                    "via": "ping",
+                    "error": f"收到 HTTP {r.status_code} 重定向（-> {loc or '未知位置'}）",
+                    "hint": "若由 http 重定向到 https，请直接填写 https:// 开头的固定域名；若跳往登录页，请检查反代路径配置。",
+                    "checked_at": checked_at,
+                }
+
+            # 若网关/Worker 仅转发 /v1/*（对 /__gateway/ping 返回 404/403），回退探测 /v1/models
+            if r.status_code in (403, 404):
+                models_url = f"{clean}/v1/models"
+                t1 = time.perf_counter()
+                r2 = await cli.get(models_url, headers={"Accept": "application/json"})
+                latency2 = max(1, int((time.perf_counter() - t1) * 1000))
+                txt2 = r2.text or ""
+                if r2.status_code == 401 and ("authentication_error" in txt2 or "API 密钥" in txt2):
+                    return {
+                        "ok": True,
+                        "reachable": True,
+                        "matched_self": False,
+                        "status_code": 401,
+                        "latency_ms": latency2,
+                        "tested_url": models_url,
+                        "via": "v1_models",
+                        "error": "",
+                        "hint": "已通过 /v1/models 鉴权响应验证连通（仅开放 /v1 API 转发时属正常表现）。",
+                        "checked_at": checked_at,
+                    }
+
+            hint_map = {
+                502: "Bad Gateway：域名或隧道已连到边缘节点，但本地 127.0.0.1:3001 服务未收到请求（请检查隧道目标地址是否为 http://127.0.0.1:3001）。",
+                504: "Gateway Timeout：上游响应超时，请检查本地网络与反代连接。",
+                530: "Cloudflare Tunnel 离线或未注册连接（HTTP 530），请确认 Tunnel Token 已生效或本地 cloudflared 正在运行。",
+            }
+            return {
+                "ok": False,
+                "reachable": True,
+                "matched_self": False,
+                "status_code": r.status_code,
+                "latency_ms": latency_ms,
+                "tested_url": ping_url,
+                "via": "ping",
+                "error": f"固定域名返回异常状态 HTTP {r.status_code}",
+                "hint": hint_map.get(r.status_code, "请检查域名反代目标（http://127.0.0.1:3001）及 Tunnel 路由配置。"),
+                "checked_at": checked_at,
+            }
+    except Exception as exc:  # noqa: BLE001
+        err_msg, hint = _classify_probe_exception(exc)
+        return {
+            "ok": False,
+            "reachable": False,
+            "matched_self": False,
+            "status_code": 0,
+            "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+            "tested_url": ping_url,
+            "via": "ping",
+            "error": err_msg,
+            "hint": hint,
+            "checked_at": checked_at,
+        }
+
+
+def _fixed_domain_status_payload() -> dict[str, Any]:
+    cfg = quota_store.get_fixed_domain(include_secret=False)
+    info = _inspect_quick_log(NAMED_LOG_FILE) if NAMED_LOG_FILE.exists() else {
+        "registered": False, "connections": 0, "protocol": "", "last_error": ""
+    }
+    running = bool(_NAMED_PROC is not None and _NAMED_PROC.poll() is None)
+    _, _, _, _, env_worker = _cf_worker_kv_config()
+    return {
+        "success": True,
+        **cfg,
+        "tunnel_running": running,
+        "tunnel_registered": bool(running and info.get("registered")),
+        "tunnel_connections": int(info.get("connections") or 0) if running else 0,
+        "tunnel_protocol": str(info.get("protocol") or _ACTIVE_NAMED_PROTOCOL or "") if running else "",
+        "tunnel_last_error": str(info.get("last_error") or ""),
+        "tunnel_log_path": str(NAMED_LOG_FILE),
+        "env_domain_suffix": DOMAIN_SUFFIX,
+        "env_worker_url": f"{env_worker}/v1" if env_worker else "",
+    }
+
+
+@app.get("/__gateway/fixed-domain")
+async def fixed_domain_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return JSONResponse(_fixed_domain_status_payload())
+
+
+@app.post("/__gateway/fixed-domain/connect")
+async def fixed_domain_connect(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+
+    try:
+        clean_url = _validate_fixed_domain_url(str(body.get("url") or ""))
+    except ValueError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+
+    raw_mode = str(body.get("mode") or "").strip().lower()
+    raw_tok = str(body.get("tunnel_token") or "").strip()
+    clear_tok = bool(body.get("clear_token"))
+    existing = quota_store.get_fixed_domain(include_secret=True)
+    mode = raw_mode if raw_mode in ("external", "cf_tunnel") else (
+        "cf_tunnel" if (raw_tok and not clear_tok) else str(existing.get("mode") or "external")
+    )
+    proto = str(body.get("protocol") or existing.get("protocol") or "auto").strip().lower()
+    if proto not in _VALID_CLOUDFLARED_PROTOCOLS:
+        proto = "auto"
+
+    effective_tok = "" if clear_tok else (raw_tok if (raw_tok and "*" not in raw_tok) else str(existing.get("tunnel_token") or ""))
+    if mode == "cf_tunnel" and not effective_tok:
+        return JSONResponse(
+            {"success": False, "message": "选择托管 Cloudflare Tunnel 时请填入 Tunnel Token；若走 Nginx/Worker/外部隧道，请选「已有反代/外部隧道」。"},
+            status_code=400,
+        )
+
+    patch: dict[str, Any] = {
+        "url": clean_url,
+        "mode": mode,
+        "protocol": proto,
+        "connected_at": int(time.time()),
+        "clear_token": clear_tok,
+    }
+    if raw_tok and "*" not in raw_tok:
+        patch["tunnel_token"] = raw_tok
+    quota_store.set_fixed_domain(patch)
+
+    tunnel_start_err = ""
+    if mode == "cf_tunnel":
+        ok_start, start_err = await asyncio.to_thread(_start_named_tunnel, effective_tok, proto)
+        if not ok_start:
+            tunnel_start_err = start_err
+        else:
+            t_info = await asyncio.to_thread(_wait_named_tunnel, 12.0)
+            if not t_info.get("registered") and t_info.get("last_error"):
+                tunnel_start_err = str(t_info["last_error"])
+    else:
+        await asyncio.to_thread(_stop_named_tunnels)
+
+    auto_test = body.get("auto_test", True) is not False
+    if auto_test:
+        check_res = await _probe_fixed_domain(clean_url)
+        if tunnel_start_err and not check_res.get("ok"):
+            check_res["error"] = f"{tunnel_start_err} | {check_res.get('error') or ''}".strip(" |")
+        quota_store.update_fixed_domain_check(check_res)
+    elif tunnel_start_err:
+        quota_store.update_fixed_domain_check(
+            {
+                "ok": False,
+                "reachable": False,
+                "matched_self": False,
+                "status_code": 0,
+                "latency_ms": 0,
+                "tested_url": f"{clean_url}/__gateway/ping",
+                "via": "tunnel",
+                "error": tunnel_start_err,
+                "hint": "请核对 Cloudflare Tunnel Token 是否正确，以及本机是否可连通 Cloudflare 边缘节点。",
+                "checked_at": int(time.time()),
+            }
+        )
+
+    return JSONResponse(_fixed_domain_status_payload())
+
+
+@app.post("/__gateway/fixed-domain/test")
+async def fixed_domain_test(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        raw_body = await request.body()
+        body = json.loads(raw_body) if raw_body else {}
+    except Exception:
+        body = {}
+    raw_url = str((body or {}).get("url") or "").strip() if isinstance(body, dict) else ""
+    saved = quota_store.get_fixed_domain()
+    target_input = raw_url or str(saved.get("url") or "")
+    try:
+        clean_url = _validate_fixed_domain_url(target_input)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+
+    check_res = await _probe_fixed_domain(clean_url)
+    if saved.get("url") and clean_url == str(saved["url"]).rstrip("/"):
+        quota_store.update_fixed_domain_check(check_res)
+    return JSONResponse({"success": True, "check": check_res, **_fixed_domain_status_payload()})
+
+
+@app.post("/__gateway/fixed-domain/disconnect")
+async def fixed_domain_disconnect(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    await asyncio.to_thread(_stop_named_tunnels)
+    quota_store.clear_fixed_domain()
+    return JSONResponse(_fixed_domain_status_payload())
 
 
 @app.get("/__gateway/quick-url")
@@ -4009,6 +4513,11 @@ def build_diagnostic_report(
             f"隧道协议配置: {_cloudflared_protocol()} | 代理配置: {_cloudflared_proxy() or 'direct (NO_PROXY=*)'}",
             f"Quick Tunnel: running={qt_running}, registered={bool(qt_active and qt_info['registered'])}, connections={int(qt_info['connections']) if qt_active else 0}, protocol={qt_info['protocol'] if qt_active else ''}, url={qt_url or '未运行'}",
             f"Quick Tunnel 最近错误: {qt_info['last_error'] or '无'}",
+            (lambda fd: (
+                f"Fixed Domain: url={fd.get('url') or '未配置'}, mode={fd.get('mode') or 'external'}, "
+                f"has_token={bool(fd.get('has_tunnel_token'))}, "
+                f"last_check_ok={(fd.get('last_check') or {}).get('ok') if fd.get('last_check') else None}"
+            ))(quota_store.get_fixed_domain()),
         ]
     )
 
@@ -4036,6 +4545,7 @@ def build_diagnostic_report(
         ("cloudflared/quick-gw.log", _active_quick_log_file(), 180),
         ("cloudflared/quick-gw.log (默认)", QUICK_LOG_FILE, 180),
         ("cloudflared/named.log", QUICK_LOG_FILE.parent / "named.log", 120),
+        ("cloudflared/named-gw.log", NAMED_LOG_FILE, 120),
         ("logs/gateway.log", logs_dir / "gateway.log", 120),
         ("gateway/gw.err.log", _GATEWAY_DIR / "gw.err.log", 120),
         ("gateway/gw.out.log", _GATEWAY_DIR / "gw.out.log", 120),
@@ -5578,7 +6088,7 @@ async def proxy(request: Request, path: str) -> Response:
         allowed = _allowed_slug()
         if allowed and slug != allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-        if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
+        if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota", "__gateway/ping"):
             return _slug_reject("该地址只提供 /v1 API 服务。")
 
     # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个，且只放行 /v1 ----------

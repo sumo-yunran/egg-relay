@@ -298,6 +298,7 @@ ADMIN_HTML = r"""<!doctype html>
     <h1>入口与朋友地址</h1>
     <div class="sub">无需 Cloudflare 域名也可直接访问管理控制台；下方可配置对外分发给朋友的 API 入口</div>
     <div class="card" id="admin-access-box">加载管理入口中...</div>
+    <div class="card" id="fixed-domain-box">加载固定域名连接口中...</div>
     <div class="card" id="friend-box">加载中...</div>
     <div class="card" id="instabox-box">加载 InstaBox 自动重启保活配置中...</div>
   </section>
@@ -1419,18 +1420,22 @@ async function openCopyModal(tokenId) {
   const token = _tokensCache.find(t => Number(t.id) === Number(tokenId));
   if (!token) return;
   const fullKey = 'sk-' + token.key;
-  const [slugRes, quickRes, quotaRes] = await Promise.all([
+  const [slugRes, quickRes, quotaRes, fdRes] = await Promise.all([
     api('/__gateway/slug').catch(() => null),
     api('/__gateway/quick-url').catch(() => null),
     api('/__gateway/quota?key=' + encodeURIComponent(fullKey)).catch(() => null),
+    api('/__gateway/fixed-domain').catch(() => null),
   ]);
   const urlCandidates = [];
+  if (fdRes && fdRes.api_url) {
+    urlCandidates.push({ label: `固定域名地址: ${fdRes.api_url}`, value: fdRes.api_url });
+  }
   if (quickRes && (quickRes.api_url || quickRes.url)) {
     const qApi = quickRes.api_url || (String(quickRes.url).replace(/\/+$/, '') + '/v1');
     urlCandidates.push({ label: `临时隧道地址: ${qApi}`, value: qApi });
   }
-  if (slugRes && slugRes.url) {
-    urlCandidates.push({ label: `固定域名地址: ${slugRes.url}`, value: slugRes.url });
+  if (slugRes && slugRes.url && !urlCandidates.some(u => u.value === slugRes.url)) {
+    urlCandidates.push({ label: `前缀域名地址: ${slugRes.url}`, value: slugRes.url });
   }
   const localApi = location.origin + '/v1';
   if (!urlCandidates.some(u => u.value === localApi)) {
@@ -2511,11 +2516,12 @@ $('tradeoff-modal')?.addEventListener('click', (e) => {
 });
 
 async function loadFriend() {
-  const [s, acc, q, ib] = await Promise.all([
+  const [s, acc, q, ib, fd] = await Promise.all([
     api('/__gateway/slug'),
     api('/__gateway/access-info').catch(() => null),
     api('/__gateway/quick-url').catch(() => ({})),
     api('/__gateway/instabox-scheduler').catch(() => null),
+    api('/__gateway/fixed-domain').catch(() => null),
   ]);
 
   const abox = $('admin-access-box');
@@ -2576,12 +2582,15 @@ async function loadFriend() {
     if (q.log_path) _diagPaths.quick_gw_log = q.log_path;
     if (q.logs_dir) _diagPaths.logs_dir = q.logs_dir;
   }
-  const fixedText = s.url
-    ? s.url
-    : (s.slug
-        ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
-        : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
-  _hasFixedDomain = Boolean(s && s.url);
+  const fixedText = (fd && fd.api_url)
+    ? fd.api_url
+    : (s.url
+        ? s.url
+        : (s.slug
+            ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
+            : '未绑定（可在上方「自有固定域名连接口」填入并连接）'));
+  _hasFixedDomain = Boolean((s && s.url) || (fd && fd.api_url));
+  renderFixedDomainBox(fd);
   const quickText = q.api_url || q.url || '未运行';
   const curProto = q.configured_protocol || 'auto';
   const regBadge = q.registered
@@ -2641,6 +2650,163 @@ async function loadFriend() {
     copyTextValue(val, '已复制临时地址: ' + val);
   });
   renderInstaboxCard(ib);
+}
+
+function renderFixedDomainCheckHtml(chk) {
+  if (!chk) return '';
+  const ts = chk.checked_at ? fmtTime(chk.checked_at) : '';
+  if (chk.ok) {
+    return `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--ok-bg);color:var(--ok-text);font-size:12.5px;line-height:1.55">` +
+      `<div><b>✅ 连通性测试通过</b> · 延迟 <b>${esc(chk.latency_ms ?? '-')}ms</b> · HTTP ${esc(chk.status_code || 200)}` +
+      `${chk.matched_self ? ' · <span class="tag ok">已确认命中本网关</span>' : ''}${ts ? ` · 检测于 ${esc(ts)}` : ''}</div>` +
+      `<div style="margin-top:4px;opacity:.92">探测地址：<span class="mono">${esc(chk.tested_url || '')}</span> — ${esc(chk.hint || '')}</div>` +
+      `</div>`;
+  }
+  return `<div class="err-box" style="margin-top:10px">` +
+    `<div><b>⚠️ 连通性测试未通过</b>${chk.status_code ? ` · HTTP ${esc(chk.status_code)}` : ''}${chk.latency_ms ? ` · ${esc(chk.latency_ms)}ms` : ''}${ts ? ` · 检测于 ${esc(ts)}` : ''}</div>` +
+    `<div style="margin-top:4px">${esc(chk.error || '无法连接固定域名')}</div>` +
+    (chk.hint ? `<div style="margin-top:4px;font-size:12px"><b>排查建议：</b>${esc(chk.hint)}</div>` : '') +
+    `</div>`;
+}
+
+function renderFixedDomainBox(fd) {
+  const box = $('fixed-domain-box');
+  if (!box) return;
+  const data = fd || {};
+  const mode = data.mode === 'cf_tunnel' ? 'cf_tunnel' : 'external';
+  const proto = data.protocol || 'auto';
+  const chk = data.last_check || null;
+  let statusBadge = '<span class="tag badge-muted" style="margin-left:8px">未绑定</span>';
+  if (data.url) {
+    if (chk && chk.ok) {
+      statusBadge = `<span class="tag ok" style="margin-left:8px">已连通 (${esc(chk.latency_ms || 0)}ms)</span>`;
+    } else if (chk && chk.ok === false) {
+      statusBadge = '<span class="tag warn" style="margin-left:8px">已保存 · 连通异常</span>';
+    } else {
+      statusBadge = '<span class="tag badge-info" style="margin-left:8px">已保存 · 待检测</span>';
+    }
+  }
+  const tunnelBadge = mode === 'cf_tunnel'
+    ? (data.tunnel_registered
+        ? `<span class="tag ok" style="margin-left:6px">Tunnel 已注册 (${esc(data.tunnel_protocol || proto)}${data.tunnel_connections ? ' ×' + esc(data.tunnel_connections) : ''})</span>`
+        : (data.tunnel_running
+            ? '<span class="tag warn" style="margin-left:6px">Tunnel 连接中/未就绪</span>'
+            : '<span class="tag badge-muted" style="margin-left:6px">Tunnel 未运行</span>'))
+    : '';
+  const tokPlaceholder = data.has_tunnel_token
+    ? `已保存 (${data.tunnel_token_masked || '已设置'})，留空保持不变`
+    : '粘贴 Cloudflare Zero Trust 生成的 Tunnel Token（eyJh...）';
+
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div><strong>自有固定域名连接口</strong>${statusBadge}${tunnelBadge}</div>
+      ${data.api_url ? `<span class="mono" style="font-size:12px;color:var(--ok)">${esc(data.api_url)}</span>` : ''}
+    </div>
+    <div style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border)">
+      <b>自己有固定域名怎么连？</b><br>
+      1. <b>托管 Cloudflare Tunnel（推荐，免公网 IP/免开端口）</b>：域名托管到 Cloudflare → Zero Trust → <b>Networks → Tunnels</b> 创建隧道并添加 Public Hostname（如 <span class="mono">api.你的域名.com</span> 指向 <span class="mono">http://127.0.0.1:3001</span>）→ 方式选「托管 Cloudflare Tunnel」粘贴 Tunnel Token，填好域名后点<b>「连接并测试连通性」</b>。<br>
+      2. <b>已有反代 / FRP / Worker 自定义域</b>：已在 Nginx / Caddy / FRP 或 Cloudflare Worker 把你的域名指向本机 <span class="mono">3001</span> 端口时，方式保持「已有反代 / 外部隧道」（无需 Token），直接填域名后点<b>「连接并测试连通性」</b>。
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:8px">
+      <select id="fd-mode" style="min-width:220px">
+        <option value="external" ${mode === 'external' ? 'selected' : ''}>已有反代 / Worker / 外部隧道</option>
+        <option value="cf_tunnel" ${mode === 'cf_tunnel' ? 'selected' : ''}>托管 Cloudflare Tunnel（Token）</option>
+      </select>
+      <input id="fd-url" type="text" value="${esc(data.url || '')}" placeholder="输入你的固定域名，如 https://api.你的域名.com" style="flex:1;min-width:240px" />
+    </div>
+    <div id="fd-token-row" class="row ${mode === 'cf_tunnel' ? '' : 'hidden'}" style="gap:8px;margin-bottom:8px">
+      <input id="fd-token" type="password" value="" placeholder="${esc(tokPlaceholder)}" style="flex:1;min-width:240px" autocomplete="off" />
+      <select id="fd-proto" title="Cloudflare Tunnel 传输协议">
+        <option value="auto" ${proto === 'auto' ? 'selected' : ''}>协议：自动</option>
+        <option value="quic" ${proto === 'quic' ? 'selected' : ''}>协议：QUIC</option>
+        <option value="http2" ${proto === 'http2' ? 'selected' : ''}>协议：HTTP/2</option>
+      </select>
+      ${data.has_tunnel_token ? '<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" id="fd-clear-token" /><span>清除Token</span></label>' : ''}
+    </div>
+    <div class="row" style="gap:8px">
+      <button type="button" class="btn primary" id="btn-fd-connect">连接并测试连通性</button>
+      <button type="button" class="btn" id="btn-fd-test">测试连通性</button>
+      <button type="button" class="btn" id="btn-fd-copy">复制固定地址</button>
+      ${data.url ? '<button type="button" class="btn danger" id="btn-fd-disconnect">断开绑定</button>' : ''}
+    </div>
+    <div id="fd-result">${renderFixedDomainCheckHtml(chk)}</div>`;
+
+  $('fd-mode')?.addEventListener('change', () => {
+    $('fd-token-row')?.classList.toggle('hidden', $('fd-mode').value !== 'cf_tunnel');
+  });
+  $('btn-fd-connect')?.addEventListener('click', run(async () => {
+    const btn = $('btn-fd-connect');
+    const urlVal = ($('fd-url')?.value || '').trim();
+    if (!urlVal) throw new Error('请先输入你的固定域名或 URL');
+    const m = $('fd-mode')?.value || 'external';
+    const tok = ($('fd-token')?.value || '').trim();
+    const clearTok = Boolean($('fd-clear-token')?.checked);
+    const pr = $('fd-proto')?.value || 'auto';
+    const oldTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = m === 'cf_tunnel' ? '正在拉起隧道并探测...' : '正在连接并探测...';
+    try {
+      const res = await api('/__gateway/fixed-domain/connect', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ url: urlVal, mode: m, tunnel_token: tok, clear_token: clearTok, protocol: pr, auto_test: true }),
+      });
+      await loadFriend();
+      if (res.last_check && res.last_check.ok) {
+        toast(`固定域名已连接且测试通过 (${res.last_check.latency_ms}ms)`, 'ok');
+      } else {
+        toast('固定域名已保存，但连通性探测未通过，请查看下方排查提示', 'err');
+      }
+    } finally {
+      if ($('btn-fd-connect')) {
+        $('btn-fd-connect').disabled = false;
+        $('btn-fd-connect').textContent = oldTxt;
+      }
+    }
+  }, 'gateway'));
+
+  $('btn-fd-test')?.addEventListener('click', run(async () => {
+    const btn = $('btn-fd-test');
+    const urlVal = ($('fd-url')?.value || '').trim();
+    const oldTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '探测中...';
+    try {
+      const res = await api('/__gateway/fixed-domain/test', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(urlVal ? { url: urlVal } : {}),
+      });
+      if ($('fd-result')) $('fd-result').innerHTML = renderFixedDomainCheckHtml(res.check);
+      if (res.check && res.check.ok) {
+        toast(`连通性测试通过 (${res.check.latency_ms}ms)`, 'ok');
+      } else {
+        toast('连通性测试未通过，请查看排查建议', 'err');
+      }
+    } finally {
+      if ($('btn-fd-test')) {
+        $('btn-fd-test').disabled = false;
+        $('btn-fd-test').textContent = oldTxt;
+      }
+    }
+  }, 'gateway'));
+
+  $('btn-fd-copy')?.addEventListener('click', () => {
+    const raw = ($('fd-url')?.value || data.url || '').trim().replace(/\/+$/, '');
+    if (!raw) {
+      toast('请先填写并连接固定域名', 'err');
+      return;
+    }
+    const norm = raw.startsWith('http://') || raw.startsWith('https://') ? raw : ('https://' + raw);
+    const apiUrl = norm.toLowerCase().endsWith('/v1') ? norm : (norm + '/v1');
+    copyTextValue(apiUrl, '已复制固定域名 API 地址: ' + apiUrl);
+  });
+
+  $('btn-fd-disconnect')?.addEventListener('click', run(async () => {
+    await api('/__gateway/fixed-domain/disconnect', { method: 'POST' });
+    await loadFriend();
+    toast('已断开并清除固定域名绑定', 'ok');
+  }, 'gateway'));
 }
 
 function renderInstaboxCard(ib) {
