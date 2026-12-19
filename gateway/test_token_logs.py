@@ -2531,14 +2531,27 @@ class TestTokenCopyOptionsAndExpiration(unittest.TestCase):
             'id="tok-settings-modal"',
             'id="set-tok-ttl"',
             'id="set-tok-expire-action"',
+            'id="quota-modal"',
+            'id="quota-defaults-modal"',
+            'id="q-refresh-mode"',
+            'id="qd-refresh-mode"',
+            'id="btn-open-quota-defaults"',
             "到期直接删除",
             "自动换新密钥",
-            "自动刷新周期配额",
+            "每天固定时间重置已用配额",
             "openCopyModal",
             "openTokenSettingsModal",
             "复制所选内容",
         ):
             self.assertIn(marker, html)
+        self.assertNotIn('id="quota-editor"', html)
+        self.assertNotIn('id="quota-defaults"', html)
+        # 确认额度刷新设置位于配额悬浮窗最顶部（在 q-def 默认上限之前）
+        qm_idx = html.index('id="quota-modal"')
+        qr_idx = html.index('id="q-refresh-mode"')
+        qd_idx = html.index('id="q-def"')
+        self.assertLess(qm_idx, qr_idx)
+        self.assertLess(qr_idx, qd_idx)
 
 
 class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
@@ -3308,6 +3321,174 @@ class TestKeyConcurrencyAndRateLimit(unittest.TestCase):
         finally:
             gateway._client = orig_client
             gateway._stats.update(orig_stats)
+
+
+class TestQuotaAutoRefreshAndModal(unittest.TestCase):
+    """验证默认每日 16:00 配额自动刷新重置、自定义刷新周期与接口配置。"""
+
+    def setUp(self):
+        self._orig_quota_data = dict(gateway.quota_store._DATA)
+        self._orig_quota_loaded = gateway.quota_store._LOADED
+        self._orig_tokens = list(gateway.token_store._TOKENS)
+        self._orig_tokens_loaded = gateway.token_store._LOADED
+        self._orig_quota_env = os.environ.get("GATEWAY_QUOTA")
+        self._orig_qfile = os.environ.get("GATEWAY_QUOTA_FILE")
+        self._orig_tfile = os.environ.get("GATEWAY_TOKENS_FILE")
+        os.environ["GATEWAY_QUOTA"] = "1"
+        os.environ["GATEWAY_QUOTA_FILE"] = str(_tmp_path("ut-refresh-quotas.json"))
+        os.environ["GATEWAY_TOKENS_FILE"] = str(_tmp_path("ut-refresh-tokens.json"))
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._LOADED = True
+        gateway.token_store._TOKENS.clear()
+        gateway.token_store._LOADED = True
+
+    def tearDown(self):
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._DATA.update(self._orig_quota_data)
+        gateway.quota_store._LOADED = self._orig_quota_loaded
+        gateway.token_store._TOKENS.clear()
+        gateway.token_store._TOKENS.extend(self._orig_tokens)
+        gateway.token_store._LOADED = self._orig_tokens_loaded
+        if self._orig_quota_env is not None:
+            os.environ["GATEWAY_QUOTA"] = self._orig_quota_env
+        else:
+            os.environ.pop("GATEWAY_QUOTA", None)
+        if self._orig_qfile is not None:
+            os.environ["GATEWAY_QUOTA_FILE"] = self._orig_qfile
+        else:
+            os.environ.pop("GATEWAY_QUOTA_FILE", None)
+        if self._orig_tfile is not None:
+            os.environ["GATEWAY_TOKENS_FILE"] = self._orig_tfile
+        else:
+            os.environ.pop("GATEWAY_TOKENS_FILE", None)
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        gateway._ADMIN_SESSIONS["ut-rf-admin"] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, "ut-rf-admin", domain="admin.example.com")
+        return cli
+
+    def test_daily_1600_default_refresh_and_per_key_overrides(self):
+        from datetime import datetime
+
+        qs = gateway.quota_store
+        cfg = qs.describe_refresh_state(None)
+        self.assertEqual(cfg["effective_mode"], "daily")
+        self.assertEqual(cfg["effective_daily_time"], "16:00")
+
+        t_before_16 = datetime(2026, 12, 19, 15, 30, 0).timestamp()
+        t_same_day_1550 = datetime(2026, 12, 19, 15, 50, 0).timestamp()
+        t_after_1605 = datetime(2026, 12, 19, 16, 5, 0).timestamp()
+        t_after_1610 = datetime(2026, 12, 19, 16, 10, 0).timestamp()
+
+        k_default = "sk-refresh-default-001"
+        k_never = "sk-refresh-never-002"
+        qs.set_model(k_default, "gemini-4-hydrogen", 5, now=t_before_16)
+        qs.set_model(k_never, "gemini-4-hydrogen", 5, now=t_before_16)
+        qs.set_key_refresh_config(k_never, {"mode": "never"}, now=t_before_16)
+
+        qs.consume(k_default, "gemini-4-hydrogen", now=t_before_16)
+        qs.consume(k_default, "gemini-4-hydrogen", now=t_before_16)
+        qs.consume(k_never, "gemini-4-hydrogen", now=t_before_16)
+
+        # 16:00 之前未重置
+        self.assertEqual(qs.check(k_default, "gemini-4-hydrogen", now=t_same_day_1550), (True, 2, 5))
+
+        # 跨过当天 16:00 后默认每日刷新清零；never 密钥保持累计不重置
+        self.assertEqual(qs.check(k_default, "gemini-4-hydrogen", now=t_after_1605), (True, 0, 5))
+        self.assertEqual(qs.check(k_never, "gemini-4-hydrogen", now=t_after_1605), (True, 1, 5))
+
+        # 16:05 再次消费 1 次后，同周期内 16:10 不会重复清零
+        qs.consume(k_default, "gemini-4-hydrogen", now=t_after_1605)
+        self.assertEqual(qs.check(k_default, "gemini-4-hydrogen", now=t_after_1610), (True, 1, 5))
+
+        # 按固定间隔刷新测试
+        t0 = datetime(2026, 12, 20, 10, 0, 0).timestamp()
+        k_iv = "sk-refresh-iv-003"
+        qs.set_model(k_iv, "gemini-4-hydrogen", 10)
+        qs.set_key_refresh_config(k_iv, {"mode": "interval", "interval_seconds": 3600}, now=t0)
+        qs.consume(k_iv, "gemini-4-hydrogen", now=t0 + 60)
+        self.assertEqual(qs.check(k_iv, "gemini-4-hydrogen", now=t0 + 1800), (True, 1, 10))
+        self.assertEqual(qs.check(k_iv, "gemini-4-hydrogen", now=t0 + 3605), (True, 0, 10))
+
+    def test_refresh_config_api_routes(self):
+        adm = self._admin_client()
+        tok = adm.post("/api/token/", json={"name": "rf-api"}).json()["data"]
+        full_key = "sk-" + tok["key"]
+
+        r_def = adm.get("/__gateway/quota/model-defaults")
+        self.assertEqual(r_def.status_code, 200)
+        self.assertEqual(r_def.json()["quota_refresh"]["effective_mode"], "daily")
+        self.assertEqual(r_def.json()["quota_refresh"]["effective_daily_time"], "16:00")
+
+        r_set_g = adm.post("/__gateway/quota/refresh-config", json={"mode": "daily", "daily_time": "08:30"})
+        self.assertEqual(r_set_g.status_code, 200)
+        self.assertEqual(r_set_g.json()["quota_refresh"]["effective_daily_time"], "08:30")
+
+        r_set_k = adm.post("/__gateway/quota/refresh-config", json={"key": full_key, "mode": "interval", "interval_seconds": 7200})
+        self.assertEqual(r_set_k.status_code, 200)
+        self.assertEqual(r_set_k.json()["refresh"]["mode"], "interval")
+        self.assertEqual(r_set_k.json()["refresh"]["effective_interval_seconds"], 7200)
+
+        r_inh = adm.post("/__gateway/quota/refresh-config", json={"key": full_key, "mode": "inherit"})
+        self.assertEqual(r_inh.status_code, 200)
+        self.assertTrue(r_inh.json()["refresh"]["inherited"])
+        self.assertEqual(r_inh.json()["refresh"]["effective_daily_time"], "08:30")
+
+    def test_token_purpose_crud_and_my_quota_display(self):
+        adm = self._admin_client()
+        pub = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+
+        # 1. 不传 purpose 时默认空字符串（向后兼容）
+        r_plain = adm.post("/api/token/", json={"name": "friend"})
+        self.assertEqual(r_plain.status_code, 200)
+        t_plain = r_plain.json()["data"]
+        self.assertEqual(t_plain["name"], "friend")
+        self.assertEqual(t_plain["purpose"], "")
+
+        # 2. 创建带 purpose 的同名密钥，并通过 GET / PUT / POST 读取修改
+        r_with = adm.post("/api/token/", json={"name": "friend", "purpose": "酒馆 SillyTavern 专用"})
+        self.assertEqual(r_with.status_code, 200)
+        t_with = r_with.json()["data"]
+        self.assertEqual(t_with["purpose"], "酒馆 SillyTavern 专用")
+
+        r_list = adm.get("/api/token/")
+        self.assertEqual(r_list.status_code, 200)
+        items = {it["id"]: it for it in r_list.json()["data"]["items"]}
+        self.assertEqual(items[t_plain["id"]]["purpose"], "")
+        self.assertEqual(items[t_with["id"]]["purpose"], "酒馆 SillyTavern 专用")
+
+        r_put = adm.put(f"/api/token/{t_with['id']}", json={"purpose": "Cherry Studio 测试"})
+        self.assertEqual(r_put.status_code, 200)
+        self.assertEqual(r_put.json()["data"]["purpose"], "Cherry Studio 测试")
+
+        r_post = adm.post(f"/api/token/{t_with['id']}", json={"purpose": "手机端酒馆"})
+        self.assertEqual(r_post.status_code, 200)
+        self.assertEqual(r_post.json()["data"]["purpose"], "手机端酒馆")
+
+        # 3. /my-quota 与「查询额度」虚拟模型同步返回 purpose
+        full_k = "sk-" + t_with["key"]
+        r_my = pub.post("/__gateway/my-quota", json={"key": full_k})
+        self.assertEqual(r_my.status_code, 200)
+        self.assertEqual(r_my.json()["purpose"], "手机端酒馆")
+
+        r_q = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {full_k}"},
+            json={"model": "查询额度", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(r_q.status_code, 200)
+        self.assertIn("用途说明：手机端酒馆", r_q.json()["choices"][0]["message"]["content"])
+
+        # 4. 清空 purpose 及 UI 控件检查
+        r_clr = adm.post(f"/api/token/{t_with['id']}/settings", json={"purpose": ""})
+        self.assertEqual(r_clr.status_code, 200)
+        self.assertEqual(r_clr.json()["data"]["purpose"], "")
+
+        html = gateway.admin_ui.ADMIN_HTML
+        for marker in ('id="tok-purpose"', 'id="set-tok-purpose"', "用途说明:", "自助查额度与用法:"):
+            self.assertIn(marker, html)
+        self.assertIn("d.purpose", gateway.MY_QUOTA_HTML)
 
 
 if __name__ == "__main__":

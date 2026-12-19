@@ -266,6 +266,10 @@ async def _token_expiry_sweep_loop() -> None:
             token_store.sweep_expired()
         except Exception:
             pass
+        try:
+            quota_store.sweep_due_refreshes()
+        except Exception:
+            pass
 
 
 @app.on_event("startup")
@@ -282,6 +286,7 @@ async def _startup() -> None:
     print("[gateway] logs loaded: %d entries" % lloaded, flush=True)
     qloaded = quota_store.load()
     print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
+    quota_store.sweep_due_refreshes()
     tloaded = token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
     token_store.sweep_expired()
@@ -2806,6 +2811,7 @@ async def quota_model_defaults_get(request: Request) -> Response:
             "success": True,
             "rows": rows,
             "fallback_default": cfg["fallback_default"],
+            "quota_refresh": quota_store.describe_refresh_state(None),
         }
     )
 
@@ -2880,8 +2886,74 @@ async def quota_model_defaults_set(request: Request) -> Response:
             }
         )
     return JSONResponse(
-        {"success": True, "rows": rows, "fallback_default": cfg["fallback_default"]}
+        {
+            "success": True,
+            "rows": rows,
+            "fallback_default": cfg["fallback_default"],
+            "quota_refresh": quota_store.describe_refresh_state(None),
+        }
     )
+
+
+@app.get("/__gateway/quota/refresh-config")
+async def quota_refresh_config_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    key = (request.query_params.get("key") or "").strip() or None
+    return JSONResponse(
+        {"success": True, "refresh": quota_store.describe_refresh_state(key)}
+    )
+
+
+@app.post("/__gateway/quota/refresh-config")
+async def quota_refresh_config_set(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    key = str(body.get("key") or "").strip()
+    patch: dict[str, Any] = {}
+    if "mode" in body and body.get("mode") is not None:
+        mode = str(body.get("mode") or "").strip().lower()
+        allowed_modes = ("inherit", "daily", "interval", "never") if key else ("daily", "interval", "never")
+        if mode not in allowed_modes:
+            return JSONResponse({"success": False, "message": "无效的刷新模式"}, status_code=400)
+        patch["mode"] = mode
+    if "daily_time" in body and body.get("daily_time") is not None:
+        raw_t = str(body.get("daily_time") or "").strip()
+        if ":" not in raw_t:
+            return JSONResponse({"success": False, "message": "时间格式应为 HH:MM"}, status_code=400)
+        try:
+            hh, mm = (int(x) for x in raw_t.split(":", 1))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError("range")
+        except Exception:
+            return JSONResponse({"success": False, "message": "时间格式应为 HH:MM (00:00~23:59)"}, status_code=400)
+        patch["daily_time"] = f"{hh:02d}:{mm:02d}"
+    if "interval_seconds" in body and body.get("interval_seconds") is not None:
+        raw_iv = body.get("interval_seconds")
+        if isinstance(raw_iv, bool):
+            return JSONResponse({"success": False, "message": "刷新间隔必须是整数秒"}, status_code=400)
+        try:
+            iv = int(raw_iv)
+        except Exception:
+            return JSONResponse({"success": False, "message": "刷新间隔必须是整数秒"}, status_code=400)
+        if iv < 60:
+            return JSONResponse({"success": False, "message": "刷新间隔至少 60 秒"}, status_code=400)
+        patch["interval_seconds"] = iv
+
+    if key:
+        quota_store.set_key_refresh_config(key, patch)
+        known = await _fetch_known_models()
+        return JSONResponse({"success": True, **quota_store.summary(key, known)})
+    info = quota_store.set_refresh_config(patch)
+    return JSONResponse({"success": True, "quota_refresh": info})
 
 
 @app.get("/__gateway/quota/keys")
@@ -4371,6 +4443,7 @@ async def api_token_create(request: Request) -> Any:
     allow_web_search = bool(body_dict.get("allow_web_search", True))
     item = token_store.create(
         name,
+        purpose=body_dict.get("purpose", ""),
         ttl_seconds=ttl_seconds,
         expires_at=expires_at,
         expire_action=expire_action,
@@ -4389,6 +4462,8 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
     kwargs: dict[str, Any] = {}
     if "name" in body:
         kwargs["name"] = body.get("name")
+    if "purpose" in body:
+        kwargs["purpose"] = body.get("purpose")
     if "ttl_seconds" in body:
         kwargs["ttl_seconds"] = body.get("ttl_seconds")
     if "expires_at" in body:
@@ -4418,6 +4493,7 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
 
 
 @app.put("/api/token/{token_id}")
+@app.post("/api/token/{token_id}")
 @app.post("/api/token/{token_id}/settings")
 async def api_token_update_settings(request: Request, token_id: int) -> Any:
     deny = _require_admin_api(request)
@@ -5113,10 +5189,17 @@ $('f').addEventListener('submit', async (e) => {
     const rlParts = [];
     rlParts.push(rl.max_concurrency > 0 ? `并发 ${rl.inflight ?? 0}/${rl.max_concurrency}` : '并发不限');
     if (rl.rate_limit_count > 0) rlParts.push(`${rl.rate_limit_window || 60}s 内限 ${rl.rate_limit_count} 次 (近窗已用 ${rl.recent_requests ?? 0})`);
+    const rf = d.refresh || {};
+    const rfText = rf.effective_mode === 'never'
+      ? '不自动刷新'
+      : rf.effective_mode === 'interval'
+        ? `每 ${Math.round((rf.effective_interval_seconds || 86400) / 60)} 分钟重置`
+        : `每天 ${rf.effective_daily_time || '16:00'} 自动刷新`;
     const scopeText = d.model_mode === 'whitelist' ? `仅限 ${(d.allowed_models || []).length} 个模型` : '全模型可用';
+    const purposeBadge = d.purpose ? ` <span class="tag muted-badge" title="用途说明">${esc(d.purpose)}</span>` : '';
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b> <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
+        <div><b>${esc(d.name)}</b>${purposeBadge} <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag info">${esc(rfText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
         <div style="font-size:12px;color:var(--muted)">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
@@ -5209,6 +5292,7 @@ async def my_quota_api(request: Request) -> Response:
         {
             "success": True,
             "name": tok.get("name") or "",
+            "purpose": token_store.normalize_purpose(tok.get("purpose")),
             "allow_web_search": bool(tok.get("allow_web_search", True)),
             "model_mode": token_store.normalize_model_mode(tok.get("model_mode")),
             "allowed_models": token_store.normalize_allowed_models(tok.get("allowed_models")),
@@ -5237,6 +5321,7 @@ async def _serve_quota_query_model(
     kid = quota_store.key_id(api_key)
     st = log_store.stats(kid)
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
+    purpose = token_store.normalize_purpose((tok or {}).get("purpose"))
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
     allowed_cnt = len(token_store.normalize_allowed_models((tok or {}).get("allowed_models")))
     scope_flag = f"仅限勾选（{allowed_cnt} 个基础模型）" if is_wl else "全模型放开"
@@ -5257,11 +5342,21 @@ async def _serve_quota_query_model(
     )
     def_q = summary.get("default", 0)
     def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
+    rf = summary.get("refresh") or {}
+    if rf.get("effective_mode") == "never":
+        rf_line = "不自动刷新（仅手动清零）"
+    elif rf.get("effective_mode") == "interval":
+        iv_s = int(rf.get("effective_interval_seconds") or 86400)
+        rf_line = f"每 {iv_s // 3600} 小时重置" if iv_s % 3600 == 0 else f"每 {max(1, iv_s // 60)} 分钟重置"
+    else:
+        rf_line = f"每天 {rf.get('effective_daily_time') or '16:00'} 自动刷新重置"
     lines = [
         f"**密钥：{name}**",
+        *([f"- 用途说明：{purpose}"] if purpose else []),
         f"- 可用模型范围：{scope_flag}",
         f"- 联网搜索权限：{search_flag}",
         f"- 有效期：{exp_line}",
+        f"- 额度刷新：{rf_line}",
         f"- 并发与频率限制：{conc_txt} · {win_txt}",
         f"- 默认每模型上限：{def_text}",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",

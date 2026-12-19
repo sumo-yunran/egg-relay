@@ -28,6 +28,7 @@ import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,8 @@ _LOADED = False
 
 UNLIMITED = -1
 _CONFIG_KEY = "__config__"
+_DEFAULT_REFRESH_TIME = "16:00"
+_DEFAULT_REFRESH_INTERVAL = 86400
 
 
 def enabled() -> bool:
@@ -164,6 +167,118 @@ def _normalize_instabox_scheduler(raw: object) -> dict[str, Any]:
     return base
 
 
+def _normalize_daily_time(raw: object, default: str = _DEFAULT_REFRESH_TIME) -> str:
+    text = str(raw or "").strip()
+    if ":" in text:
+        parts = text.split(":", 1)
+        try:
+            hh = int(parts[0])
+            mm = int(parts[1])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return f"{hh:02d}:{mm:02d}"
+        except (ValueError, TypeError):
+            pass
+    return default
+
+
+def _default_quota_refresh() -> dict[str, Any]:
+    env_mode = (os.getenv("GATEWAY_QUOTA_REFRESH_MODE") or "").strip().lower()
+    mode = env_mode if env_mode in ("daily", "interval", "never") else "daily"
+    daily_time = _normalize_daily_time(os.getenv("GATEWAY_QUOTA_REFRESH_TIME"), _DEFAULT_REFRESH_TIME)
+    iv = max(60, _env_nonneg_int("GATEWAY_QUOTA_REFRESH_INTERVAL", _DEFAULT_REFRESH_INTERVAL) or _DEFAULT_REFRESH_INTERVAL)
+    return {
+        "mode": mode,
+        "daily_time": daily_time,
+        "interval_seconds": iv,
+    }
+
+
+def _normalize_quota_refresh(raw: object, *, allow_inherit: bool = False) -> dict[str, Any] | None:
+    if raw is None:
+        return None if allow_inherit else _default_quota_refresh()
+    if not isinstance(raw, dict):
+        return None if allow_inherit else _default_quota_refresh()
+    raw_mode = str(raw.get("mode") or "").strip().lower()
+    if allow_inherit and raw_mode in ("", "inherit", "global", "default"):
+        return None
+    base = _default_quota_refresh()
+    if raw_mode in ("daily", "interval", "never"):
+        base["mode"] = raw_mode
+    if "daily_time" in raw and raw.get("daily_time") is not None:
+        base["daily_time"] = _normalize_daily_time(raw.get("daily_time"), base["daily_time"])
+    if "interval_seconds" in raw and raw.get("interval_seconds") is not None and not isinstance(raw.get("interval_seconds"), bool):
+        try:
+            base["interval_seconds"] = max(60, int(raw.get("interval_seconds")))
+        except (ValueError, TypeError):
+            pass
+    return base
+
+
+def _refresh_bounds(eff_cfg: dict[str, Any], now_ts: float, last_ref: float) -> tuple[float | None, float | None]:
+    """返回 (最近已过触发边界时间戳, 下一次触发边界时间戳)。"""
+    mode = str(eff_cfg.get("mode") or "daily")
+    if mode == "never":
+        return None, None
+    if mode == "interval":
+        iv = max(60, int(eff_cfg.get("interval_seconds") or _DEFAULT_REFRESH_INTERVAL))
+        anchor = float(last_ref or now_ts)
+        next_ts = anchor + iv
+        if now_ts >= next_ts:
+            steps = int((now_ts - anchor) // iv)
+            latest_ts = anchor + steps * iv
+            return latest_ts, latest_ts + iv
+        return None, next_ts
+    # daily
+    t_str = _normalize_daily_time(eff_cfg.get("daily_time"), _DEFAULT_REFRESH_TIME)
+    hh, mm = (int(x) for x in t_str.split(":", 1))
+    dt = datetime.fromtimestamp(now_ts)
+    today_anchor = dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    latest_dt = today_anchor if dt >= today_anchor else (today_anchor - timedelta(days=1))
+    next_dt = latest_dt + timedelta(days=1)
+    return latest_dt.timestamp(), next_dt.timestamp()
+
+
+def _refresh_slot_if_due(
+    item: dict[str, Any], cfg: dict[str, Any], now_ts: float
+) -> tuple[bool, float | None]:
+    """按有效刷新策略检查单条配额槽是否到期；到期则清零 used 并推进 last_refresh_at。"""
+    key_cfg = _normalize_quota_refresh(item.get("refresh"), allow_inherit=True)
+    eff_cfg = key_cfg if key_cfg is not None else _normalize_quota_refresh(cfg.get("quota_refresh"))
+    assert eff_cfg is not None
+    raw_last = item.get("last_refresh_at")
+    last_ref = float(raw_last) if isinstance(raw_last, (int, float)) and raw_last > 0 else float(item.get("updated_at") or now_ts)
+    mode = str(eff_cfg.get("mode") or "daily")
+    if mode == "never":
+        if not item.get("last_refresh_at"):
+            item["last_refresh_at"] = last_ref
+        return False, None
+
+    latest_ts, next_ts = _refresh_bounds(eff_cfg, now_ts, last_ref)
+    dirty = False
+    if mode == "interval":
+        if latest_ts is not None:
+            if item.get("used"):
+                item["used"].clear()
+                item["updated_at"] = now_ts
+                dirty = True
+            item["last_refresh_at"] = latest_ts
+            return dirty, next_ts
+        if not item.get("last_refresh_at"):
+            item["last_refresh_at"] = last_ref
+        return False, next_ts
+
+    # daily: last_ref < latest_ts 说明跨越了最近一次每日重置时间点
+    if latest_ts is not None and last_ref < latest_ts:
+        if item.get("used"):
+            item["used"].clear()
+            item["updated_at"] = now_ts
+            dirty = True
+        item["last_refresh_at"] = now_ts if dirty else latest_ts
+    elif not item.get("last_refresh_at"):
+        item["last_refresh_at"] = last_ref
+    return dirty, next_ts
+
+
 def _config() -> dict[str, Any]:
     cfg = _DATA.get(_CONFIG_KEY)
     if not isinstance(cfg, dict):
@@ -172,6 +287,7 @@ def _config() -> dict[str, Any]:
             "fallback_default": default_quota(),
             "key_rate_defaults": _default_key_rate_defaults(),
             "instabox_scheduler": _default_instabox_scheduler(),
+            "quota_refresh": _default_quota_refresh(),
             "updated_at": 0,
         }
         _DATA[_CONFIG_KEY] = cfg
@@ -179,6 +295,7 @@ def _config() -> dict[str, Any]:
     cfg.setdefault("fallback_default", default_quota())
     cfg["key_rate_defaults"] = _normalize_key_rate_defaults(cfg.get("key_rate_defaults"))
     cfg["instabox_scheduler"] = _normalize_instabox_scheduler(cfg.get("instabox_scheduler"))
+    cfg["quota_refresh"] = _normalize_quota_refresh(cfg.get("quota_refresh"))
     return cfg
 
 
@@ -243,6 +360,7 @@ def load() -> int:
                         "fallback_default": int(item.get("fallback_default", default_quota())),
                         "key_rate_defaults": _normalize_key_rate_defaults(item.get("key_rate_defaults")),
                         "instabox_scheduler": _normalize_instabox_scheduler(item.get("instabox_scheduler")),
+                        "quota_refresh": _normalize_quota_refresh(item.get("quota_refresh")),
                         "updated_at": item.get("updated_at") or 0,
                     }
                 continue
@@ -252,21 +370,26 @@ def load() -> int:
                     "default": (None if raw_default is None else int(raw_default)),
                     "models": dict(item.get("models") or {}),
                     "used": dict(item.get("used") or {}),
+                    "refresh": _normalize_quota_refresh(item.get("refresh"), allow_inherit=True),
+                    "last_refresh_at": item.get("last_refresh_at") or item.get("updated_at") or 0,
                     "preview": item.get("preview") or "",
                     "updated_at": item.get("updated_at") or 0,
                 }
     return max(0, len(_DATA) - (1 if _CONFIG_KEY in _DATA else 0))
 
 
-def _slot(kid: str, preview: str | None = None) -> dict[str, Any]:
+def _slot(kid: str, preview: str | None = None, *, now_ts: float | None = None) -> dict[str, Any]:
     item = _DATA.get(kid)
+    cur_ts = time.time() if now_ts is None else float(now_ts)
     if item is None or not isinstance(item, dict) or kid == _CONFIG_KEY:
         item = {
             "default": None,
             "models": {},
             "used": {},
+            "refresh": None,
+            "last_refresh_at": cur_ts,
             "preview": preview or "",
-            "updated_at": time.time(),
+            "updated_at": cur_ts,
         }
         _DATA[kid] = item
     elif preview:
@@ -394,6 +517,116 @@ def set_model_default(model: str, n: int | None) -> dict[str, Any]:
         }
 
 
+def _describe_refresh_locked(
+    item: dict[str, Any] | None, cfg: dict[str, Any], now_ts: float
+) -> dict[str, Any]:
+    global_cfg = _normalize_quota_refresh(cfg.get("quota_refresh"))
+    assert global_cfg is not None
+    key_cfg = _normalize_quota_refresh(item.get("refresh"), allow_inherit=True) if isinstance(item, dict) else None
+    eff_cfg = key_cfg if key_cfg is not None else global_cfg
+    inherited = key_cfg is None
+    last_ref = (
+        float(item.get("last_refresh_at") or item.get("updated_at") or now_ts)
+        if isinstance(item, dict)
+        else now_ts
+    )
+    _, next_ts = _refresh_bounds(eff_cfg, now_ts, last_ref)
+    return {
+        "mode": "inherit" if inherited else eff_cfg["mode"],
+        "daily_time": eff_cfg["daily_time"],
+        "interval_seconds": int(eff_cfg["interval_seconds"]),
+        "inherited": inherited,
+        "effective_mode": eff_cfg["mode"],
+        "effective_daily_time": eff_cfg["daily_time"],
+        "effective_interval_seconds": int(eff_cfg["interval_seconds"]),
+        "global_mode": global_cfg["mode"],
+        "global_daily_time": global_cfg["daily_time"],
+        "global_interval_seconds": int(global_cfg["interval_seconds"]),
+        "last_refresh_at": int(last_ref) if isinstance(item, dict) and last_ref > 0 else None,
+        "next_refresh_at": int(next_ts) if next_ts is not None else None,
+    }
+
+
+def describe_refresh_state(
+    api_key: str | None = None, *, now: float | None = None
+) -> dict[str, Any]:
+    """返回全局或指定密钥当前的配额自动刷新规则与下次刷新时间。"""
+    now_ts = time.time() if now is None else float(now)
+    kid = key_id(api_key) if api_key else ""
+    with _LOCK:
+        cfg = _config()
+        item = None
+        if kid:
+            item = _slot(kid, key_preview(api_key or ""), now_ts=now_ts)
+            if _refresh_slot_if_due(item, cfg, now_ts)[0]:
+                _persist()
+        return _describe_refresh_locked(item, cfg, now_ts)
+
+
+def set_refresh_config(
+    patch: dict[str, Any], *, now: float | None = None
+) -> dict[str, Any]:
+    """设置全局默认配额自动刷新策略（默认每天 16:00）。"""
+    now_ts = time.time() if now is None else float(now)
+    with _LOCK:
+        cfg = _config()
+        cur = dict(cfg["quota_refresh"])
+        merged = {**cur, **(patch or {})}
+        norm = _normalize_quota_refresh(merged, allow_inherit=False)
+        assert norm is not None
+        cfg["quota_refresh"] = norm
+        cfg["updated_at"] = now_ts
+        if norm["mode"] == "interval":
+            for k, slot in _DATA.items():
+                if k == _CONFIG_KEY or not isinstance(slot, dict):
+                    continue
+                if slot.get("refresh") is None:
+                    slot["last_refresh_at"] = now_ts
+        _persist()
+        return _describe_refresh_locked(None, cfg, now_ts)
+
+
+def set_key_refresh_config(
+    api_key: str, patch: dict[str, Any] | None, *, now: float | None = None
+) -> dict[str, Any]:
+    """设置单密钥的配额刷新策略（传 None 或 mode=inherit 表示跟随全局）。"""
+    now_ts = time.time() if now is None else float(now)
+    kid = key_id(api_key)
+    with _LOCK:
+        cfg = _config()
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
+        raw_mode = str((patch or {}).get("mode") or "").strip().lower()
+        if patch is None or raw_mode in ("", "inherit", "global", "default"):
+            item["refresh"] = None
+        else:
+            prev = _normalize_quota_refresh(item.get("refresh"), allow_inherit=True) or dict(cfg["quota_refresh"])
+            merged = {**prev, **patch}
+            item["refresh"] = _normalize_quota_refresh(merged, allow_inherit=False)
+            if item["refresh"] and item["refresh"]["mode"] == "interval":
+                item["last_refresh_at"] = now_ts
+        item["updated_at"] = now_ts
+        _refresh_slot_if_due(item, cfg, now_ts)
+        _persist()
+        return _describe_refresh_locked(item, cfg, now_ts)
+
+
+def sweep_due_refreshes(*, now: float | None = None) -> int:
+    """巡检所有密钥配额槽，到达刷新点时自动清零已用次数。"""
+    now_ts = time.time() if now is None else float(now)
+    reset_count = 0
+    with _LOCK:
+        cfg = _config()
+        for k, item in _DATA.items():
+            if k == _CONFIG_KEY or not isinstance(item, dict):
+                continue
+            dirty, _ = _refresh_slot_if_due(item, cfg, now_ts)
+            if dirty:
+                reset_count += 1
+        if reset_count > 0:
+            _persist()
+    return reset_count
+
+
 def set_fallback_default(n: int) -> dict[str, Any]:
     with _LOCK:
         cfg = _config()
@@ -409,11 +642,14 @@ def set_fallback_default(n: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- 单 key 操作
 
 
-def get(api_key: str) -> dict[str, Any]:
+def get(api_key: str, *, now: float | None = None) -> dict[str, Any]:
     kid = key_id(api_key)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         cfg = _config()
+        if _refresh_slot_if_due(item, cfg, now_ts)[0]:
+            _persist()
         eff_default = (
             int(item["default"])
             if item.get("default") is not None
@@ -425,40 +661,44 @@ def get(api_key: str) -> dict[str, Any]:
             "default": eff_default,
             "models": dict(item["models"]),
             "used": dict(item["used"]),
+            "refresh": _describe_refresh_locked(item, cfg, now_ts),
         }
 
 
-def set_default(api_key: str, n: int | None) -> dict[str, Any]:
+def set_default(api_key: str, n: int | None, *, now: float | None = None) -> dict[str, Any]:
     """设置单个密钥的默认上限；n=None 表示恢复跟随全局兜底。"""
     kid = key_id(api_key)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["default"] = None if n is None else int(n)
-        item["updated_at"] = time.time()
+        item["updated_at"] = now_ts
         _persist()
-    return get(api_key)
+    return get(api_key, now=now_ts)
 
 
-def set_model(api_key: str, model: str, n: int) -> dict[str, Any]:
+def set_model(api_key: str, model: str, n: int, *, now: float | None = None) -> dict[str, Any]:
     kid = key_id(api_key)
     base = _base_model(model)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["models"][base] = int(n)
-        item["updated_at"] = time.time()
+        item["updated_at"] = now_ts
         _persist()
-    return get(api_key)
+    return get(api_key, now=now_ts)
 
 
-def remove_model(api_key: str, model: str) -> dict[str, Any]:
+def remove_model(api_key: str, model: str, *, now: float | None = None) -> dict[str, Any]:
     kid = key_id(api_key)
     base = _base_model(model)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["models"].pop(base, None)
-        item["updated_at"] = time.time()
+        item["updated_at"] = now_ts
         _persist()
-    return get(api_key)
+    return get(api_key, now=now_ts)
 
 
 def effective_quota(api_key: str, model: str) -> tuple[int, str]:
@@ -475,46 +715,56 @@ def quota_for(api_key: str, model: str) -> int:
     return effective_quota(api_key, model)[0]
 
 
-def check(api_key: str, model: str) -> tuple[bool, int, int]:
-    """返回 (是否放行, 已用, 配额)。配额 -1 时永远放行。"""
+def check(api_key: str, model: str, *, now: float | None = None) -> tuple[bool, int, int]:
+    """返回 (是否放行, 已用, 配额)。配额 -1 时永远放行；到期自动刷新清零。"""
     if not enabled():
         return True, 0, UNLIMITED
     base = _base_model(model)
     kid = key_id(api_key)
-    q = quota_for(api_key, model)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
         item = _DATA.get(kid)
-        used = 0
+        cfg = _config()
         if isinstance(item, dict):
+            if _refresh_slot_if_due(item, cfg, now_ts)[0]:
+                _persist()
             used = int(item.get("used", {}).get(base, 0))
+        else:
+            used = 0
+        q, _ = _resolve_effective(item if isinstance(item, dict) else None, base, cfg)
     if q == UNLIMITED:
         return True, used, q
     return used < q, used, q
 
 
-def consume(api_key: str, model: str) -> None:
+def consume(api_key: str, model: str, *, now: float | None = None) -> None:
     if not enabled():
         return
     kid = key_id(api_key)
     base = _base_model(model)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
+        cfg = _config()
+        _refresh_slot_if_due(item, cfg, now_ts)
         item["used"][base] = int(item["used"].get(base, 0)) + 1
-        item["updated_at"] = time.time()
+        item["updated_at"] = now_ts
         _persist()
 
 
-def reset(api_key: str, model: str | None = None) -> dict[str, Any]:
+def reset(api_key: str, model: str | None = None, *, now: float | None = None) -> dict[str, Any]:
     kid = key_id(api_key)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         if model:
             item["used"].pop(_base_model(model), None)
         else:
             item["used"].clear()
-        item["updated_at"] = time.time()
+            item["last_refresh_at"] = now_ts
+        item["updated_at"] = now_ts
         _persist()
-    return get(api_key)
+    return get(api_key, now=now_ts)
 
 
 def migrate_key(
@@ -525,6 +775,7 @@ def migrate_key(
     new_kid = key_id(new_api_key)
     if not old_kid or not new_kid or old_kid == new_kid:
         return False
+    now_ts = time.time()
     with _LOCK:
         old_item = _DATA.pop(old_kid, None)
         if isinstance(old_item, dict):
@@ -532,8 +783,10 @@ def migrate_key(
                 "default": old_item.get("default"),
                 "models": dict(old_item.get("models") or {}),
                 "used": {} if reset_used else dict(old_item.get("used") or {}),
+                "refresh": _normalize_quota_refresh(old_item.get("refresh"), allow_inherit=True),
+                "last_refresh_at": now_ts if reset_used else (old_item.get("last_refresh_at") or now_ts),
                 "preview": key_preview(new_api_key),
-                "updated_at": time.time(),
+                "updated_at": now_ts,
             }
             _persist()
             return True
@@ -553,12 +806,18 @@ def delete_key(api_key: str) -> bool:
     return False
 
 
-def summary(api_key: str, known_models: list[str] | None = None) -> dict[str, Any]:
-    """给管理界面用：每个模型一行（有效配额 + 来源 + 已用 + 剩余）。"""
+def summary(
+    api_key: str, known_models: list[str] | None = None, *, now: float | None = None
+) -> dict[str, Any]:
+    """给管理界面用：每个模型一行（有效配额 + 来源 + 已用 + 剩余 + 自动刷新规则）。"""
     kid = key_id(api_key)
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
-        item = _slot(kid, key_preview(api_key))
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         cfg = _config()
+        if _refresh_slot_if_due(item, cfg, now_ts)[0]:
+            _persist()
+        refresh_info = _describe_refresh_locked(item, cfg, now_ts)
         item_snap = {
             "default": item.get("default"),
             "models": dict(item["models"]),
@@ -604,19 +863,24 @@ def summary(api_key: str, known_models: list[str] | None = None) -> dict[str, An
         "default": eff_default,
         "model_defaults": cfg_snap["model_defaults"],
         "fallback_default": fallback,
+        "refresh": refresh_info,
         "rows": rows,
         "total_used": sum(int(v) for v in item_snap["used"].values()),
     }
 
 
-def list_all_keys() -> list[dict[str, Any]]:
+def list_all_keys(*, now: float | None = None) -> list[dict[str, Any]]:
+    now_ts = time.time() if now is None else float(now)
     with _LOCK:
         cfg = _config()
+        any_dirty = False
         fallback = int(cfg["fallback_default"])
         out = []
         for kid, item in _DATA.items():
             if kid == _CONFIG_KEY or not isinstance(item, dict):
                 continue
+            if _refresh_slot_if_due(item, cfg, now_ts)[0]:
+                any_dirty = True
             eff_default = (
                 int(item["default"])
                 if item.get("default") is not None
@@ -629,8 +893,11 @@ def list_all_keys() -> list[dict[str, Any]]:
                     "default": eff_default,
                     "custom_models": len(item.get("models") or {}),
                     "total_used": sum(int(v) for v in (item.get("used") or {}).values()),
+                    "refresh": _describe_refresh_locked(item, cfg, now_ts),
                     "updated_at": item.get("updated_at") or 0,
                 }
             )
+        if any_dirty:
+            _persist()
     out.sort(key=lambda x: x["updated_at"], reverse=True)
     return out
