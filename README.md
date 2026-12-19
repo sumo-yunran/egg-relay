@@ -87,23 +87,25 @@ docker compose up -d --build
 ## 核心特性
 
 1. **独立中转网关与统一控制台 (`gateway/`)**：
-   - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；
-   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；支持复制密钥时多选附带 URL/配额/有效期与 `/my` 用法、密钥有效期与到期处理策略（删除 / 自动换新密钥 / 自动刷新周期配额）；
-   - Cloudflare 100s 防 524 心跳保活、按 `(API Key, 模型)` 隔离缓存与 `<模型>-缓存` 提取、按模型配额与 `查询额度` 模型 / `/my` 自助查询页、短时连续报错自动冷却熔断。
+   - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；支持一键切换 **暗夜/白天模式** 与 **自定义背景图/渐变/主题色**；
+   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；支持单密钥并发上限与时间窗限流（含全局默认模板及 `-1` 不限，超限快返 `429`）、复制密钥时多选附带 URL/配额/有效期与 `/my` 用法、密钥有效期与到期处理策略（删除 / 自动换新密钥 / 自动刷新周期配额）；
+   - Cloudflare 100s 防 524 心跳保活、按 `(API Key, 模型)` 隔离缓存与 `<模型>-缓存` 提取、按模型配额与 `查询额度` 模型 / `/my` 自助查询页（支持暗夜/白天切换）、短时连续报错自动冷却熔断。
 2. **本地反代上游 (`aistudio-api/`)**：
    - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `Pro_Trial` 账号识别与 `gemini-4-helium` (`4he`) 等级配额、自动发现新上游模型与手动新增模型一体化配置弹窗（6 层级自定义配额、订阅准入、归属代际、`hi` 连通性探测）、`4系 / 5系` 自动归类、按出场时间排序与同步 `/v1/models`，以及任意模型双向可逆标星参考模板；
-   - 支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`，自动规范化 `/v1`）。
+   - **调度并发与限流**：单号默认最高 `5` 并发（可在配置改任意值或 `0` 不限）+ 全局总并发与时间窗请求限流；单号满并发自动分流给其他空闲账号，全池满载/超频快速返回 `429`；
+   - 支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`，自动剥离 `/v1` 与误贴的 `/portal-<令牌>`，原生透传上游 `流式扛截断-` 并提供可选 `expose_native_wrappers` 展开开关）、控制台 **暗夜/白天一键切换与自定义背景/主题色**。
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
 4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
    - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
-   - `keeper/instabox_scheduler.py`：**固定时间重启与拉起沙箱**（替代持续 Ping / 高频轮询保活），支持每日固定时刻表（`INSTABOX_RESTART_TIMES`）、固定间隔（`INSTABOX_RESTART_INTERVAL`）或 `--once` 单次触发；非触发时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
+   - `keeper/instabox_scheduler.py`：**InstaBox 自动重启保活（默认关闭：`INSTABOX_SCHEDULER_ENABLED=0`）**：可在 `.env` 或 `/admin → 入口与朋友地址` 按需开启，开启后默认 **每 6 小时、每日固定时间重启四次（`00:00,06:00,12:00,18:00`）**（也可自定义时刻表或间隔；免费版单次连续最多存活 8 小时/480 分钟），其余时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
 
 ---
 
 ## 相关文档
 
 - **管理员搭建与运维手册**（混合架构 / Tailscale / Cloudflare Tunnel / InstaBox）：[docs/DEPLOY_AND_ADMIN_GUIDE.md](docs/DEPLOY_AND_ADMIN_GUIDE.md)
+- **Cloudflare Worker + KV / 免费域名 0 元固定入口教程**（解决重启换临时隧道 URL）：[docs/CF_WORKER_FIXED_URL_GUIDE.md](docs/CF_WORKER_FIXED_URL_GUIDE.md)
 - **朋友 API 使用手册模板**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **AI 自动复现规格蓝图**：[docs/AI_DEPLOY_SPEC.md](docs/AI_DEPLOY_SPEC.md)
 - **Edge Cookie 自动同步扩展说明**：[extension/edge-cookie-sync/README.md](extension/edge-cookie-sync/README.md)
