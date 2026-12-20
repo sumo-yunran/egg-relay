@@ -6,7 +6,9 @@
 
 ---
 
-## 模板一：全自动一键部署 + 组网闭环提示词（本机 / 旁路由 / VPS / Docker / 独立上游）
+## 模板一：双端 DIY 版全自动一键部署提示词（本机 / 旁路由 / VPS / Docker / 原生）
+
+> **适用**：在 Linux / macOS / Windows / 局域网旁路由 / 云服务器 / InstaBox 部署源码版（[sumo-yunran/egg-relay](https://github.com/sumo-yunran/egg-relay)）。Windows 新手若想免配环境直接用整合软件，请跳到下方 **[模板二（桌面整合版）](#模板二windows-桌面整合版全自动帮装与配置提示词)**。
 
 把 `【这里按你的实际情况填写】` 修改后（不用的选项可直接删掉或留默认），整段复制发送给你的 AI Agent：
 
@@ -50,7 +52,44 @@
 
 ---
 
-## 模板二：轻量版「已跑通本地 / 桌面版，仅让 AI 用内置浏览器配置固定公网入口」
+## 模板二：Windows 桌面整合版全自动帮装与配置提示词（免 Python / Docker）
+
+> **适用**：不想装 Python / Docker、想在 Windows 10/11 上直接跑桌面软件 [su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop) 的用户，可把下段直接发给 AI Agent 帮你下载安装包/便携版并配好代理、独立上游和公网入口：
+
+```markdown
+请帮我在当前 Windows 电脑上安装、初始化并配置好 **Egg Relay 桌面整合版（https://github.com/su-moyun/egg-relay-desktop）**，尽量全部由你自动完成，只在需要我手动登录 Google / Cloudflare 账号或确认授权时再叫我。
+
+### 一、我的环境与需求（按实际情况修改）
+1. **安装方式偏好**：【填：标准安装版 EggRelay-Setup-win-x64.exe（免管理员装到当前用户目录）/ 绿色便携版 EggRelay-win-x64-portable.zip（解压即用）】
+2. **本机代理地址**：【填：如 http://127.0.0.1:7890 ，若跟随系统代理写 auto，海外直连写 direct】
+3. **上游来源（可多选）**：
+   - 【选项 A】使用内置 Google AI Studio 账号池（配好后我通过软件内置「内嵌登录」或「Edge 自动导入」登录 Google 账号）
+   - 【选项 B】接入我已有的第三方 / 局域网 OpenAI 兼容反代（例如手机/旁路由的 PG 等反代，地址是：【填如 http://192.168.x.x:端口/v1】，Key 是：【填或写“无”】），请启动软件后打开 `/admin → 本地反代 (aistudio-api) → 独立上游 (/upstreams)` 帮我接入并做好并发限制
+4. **公网访问与域名方案**：
+   - 【选项 1 · 先用零域名临时隧道】启用内置 `cloudflared.exe` 临时公网隧道（如开 Clash Verge TUN 遇断连优先排查 TUN 规则或切 `QUIC`），确认 `/login`、`/admin` 公网返回 404
+   - 【选项 2 · 我有域名】我的域名是：【填如 xxx.dpdns.org 或自己的域名】，我已在你的内置浏览器登录 Cloudflare（以及域名商），请帮我配置好 Named Tunnel 并拿到 `TUNNEL_TOKEN` 接到桌面版 `/admin → 入口与朋友地址` 的「自有固定域名连接口」并测通
+   - 【选项 3 · 无域名但想固定入口】请帮我在已登录的 Cloudflare 配置 0 元 Worker + KV 固定入口（参考核心文档 `docs/CF_WORKER_FIXED_URL_GUIDE.md`）
+
+### 二、强约束（务必遵守）
+1. **先读官方桌面版文档**：先读取 `https://github.com/su-moyun/egg-relay-desktop` 的 `README.md` 与 `desktop/README.md`（若涉及核心网关/Worker 文档可对照 `https://github.com/sumo-yunran/egg-relay` 的 `docs/`）。
+2. **禁止多余组件**：桌面整合版已自带反代（随机端口）+ 网关（`:3001`）+ 快捷助手 + 托盘常驻 + 隧道，**绝对不要另装 Python/Docker 源码版或 New API**。
+3. **下载与校验**：从 `https://github.com/su-moyun/egg-relay-desktop/releases` 获取最新发行版产物并核对 `SHA256SUMS.txt`；如选择绿色便携版需要随文件夹迁移数据，可在 `EggRelay.exe` 同级目录创建 `portable.flag`。如果是 Win10 且缺少 WebView2 Runtime 请提醒或协助安装。
+4. **安全与不要误用端口**：日常本机使用或发给朋友均统一走网关 **`http://127.0.0.1:3001/v1`**（或公网隧道/固定域名 `/v1`），底层随机端口仅作内部调试兜底；注意保护 `%LOCALAPPDATA%\EggRelay`（或便携 `EggRelayData`）下的凭据与数据，不要删除旧用户数据。
+
+### 三、完成前你必须自己跑通的验收
+1. 桌面软件已启动且系统健康：`http://127.0.0.1:3001/__gateway/health` 返回 200，快捷助手与 `/admin` 能正常打开；
+2. 代理与上游状态正常：如接了独立上游，拉取模型成功；如选择了临时隧道或固定域名，确认连接状态为已注册或端到端测通，且公网访问 `/login`、`/admin` 返回 404；
+3. 生成一条测试用 `sk-...` 密钥，实发一条 `/v1/models` 或对话请求验证通畅。
+
+### 四、最后向我交付
+1. 安装目录与数据/日志目录位置（以便后续托盘/排障打开）；
+2. 快捷助手与 `/admin` 管理员后台地址、默认密码查看方式（及私密 `/portal-` 入口）；
+3. 本机直连及朋友可用的 `/v1` 地址、`/my` 查额地址与测试 `sk-...` 密钥，以及如选了选项 A 时接下来点击「内嵌登录 / Edge 自动导入」添加 Google 账号的最简步骤。
+```
+
+---
+
+## 模板三：轻量版「已跑通本地 / 桌面版，仅让 AI 用内置浏览器配置固定公网入口」
 
 适合已经用 **方案 B（Windows 桌面整合版 `su-moyun/egg-relay-desktop`）** 或已经按手册跑起本地服务、只差域名和 Cloudflare 配置的情况：
 
