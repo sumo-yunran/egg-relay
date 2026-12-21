@@ -54,6 +54,12 @@ ADMIN_HTML = r"""<!doctype html>
   .nav-btn:hover { background: var(--hover-bg); }
   .nav-btn.active { background: var(--brand-bg); color: var(--brand); font-weight: 600; }
   .nav-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .nav-ver-btn { width: 100%; border: 1px solid var(--border); background: var(--surface-subtle); color: var(--muted); border-radius: 8px; padding: 5px 8px; font-size: 11.5px; cursor: pointer; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 6px; transition: background .15s ease, border-color .15s ease, color .15s ease; }
+  .nav-ver-btn:hover { background: var(--hover-bg); border-color: var(--brand); color: var(--text); }
+  .nav-ver-btn.has-update { border-color: var(--warn); color: var(--warn-text); background: var(--warn-bg); }
+  .upd-commits { margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--surface-subtle); border: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }
+  .upd-commit-row { display: flex; gap: 8px; align-items: baseline; line-height: 1.45; }
+  .upd-cmd-box { margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--surface-subtle); border: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
   main { margin-left: 224px; flex: 1; padding: 24px 28px; max-width: 1280px; }
   h1 { margin: 0 0 6px; font-size: 22px; }
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
@@ -182,6 +188,7 @@ ADMIN_HTML = r"""<!doctype html>
   <button class="nav-btn" data-tab="upstream" data-up-path="/requests">上游请求明细</button>
   <div class="nav-foot">
     <div style="display:flex;flex-direction:column;gap:6px">
+      <button type="button" class="nav-ver-btn mono" id="nav-version-badge" title="点击跳转到概览查看版本与仓库更新"><span>v: 加载中...</span></button>
       <a href="/upstream/" target="_blank" rel="noopener noreferrer" style="color:var(--brand);text-decoration:none;font-weight:500">↗ 独立标签打开上游面板</a>
       <button class="btn" id="btn-logout" style="width:100%;padding:6px 10px;font-size:12px">退出登录</button>
     </div>
@@ -195,6 +202,7 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="sub">保活网关 + 本地反代上游 + 缓存状态一站式监控</div>
     <div class="grid" id="ov-stats"></div>
     <div class="card" id="ov-upstream-box">加载本地反代状态中...</div>
+    <div class="card" id="ov-update-box">加载版本与仓库更新状态中...</div>
     <div class="card" id="ov-direct-box">加载本机与内网直连入口中...</div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
@@ -1443,14 +1451,282 @@ async function refreshTokenPageBars() {
   }
 }
 
+let _repoUpdateState = null;
+let _repoUpdateBusy = false;
+let _repoRestarting = false;
+
+function updateNavVersionBadge(st) {
+  const el = $('nav-version-badge');
+  if (!el || !st) return;
+  const modePrefix = st.mode === 'git' ? 'v/git'
+    : (st.mode === 'snapshot' ? 'v/snap'
+      : (st.mode === 'docker' ? 'v/docker' : 'v/desktop'));
+  const ver = st.short_sha || (st.sha ? String(st.sha).slice(0, 7) : 'unknown');
+  const hasUpd = Boolean(st.has_update);
+  el.classList.toggle('has-update', hasUpd);
+  el.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(modePrefix)}: ${esc(ver)}</span>`
+    + (hasUpd ? '<span style="font-weight:700;flex:0 0 auto">有更新</span>' : '');
+  el.title = st.summary ? `${modePrefix}: ${ver} · ${st.summary}（点击查看仓库更新）` : '点击跳转到概览查看版本与仓库更新';
+}
+
+function renderRepoUpdateBox(st) {
+  const box = $('ov-update-box');
+  if (!box) return;
+  if (!st) {
+    box.innerHTML = '<div style="font-size:13px;color:var(--muted)">暂未获取到版本与仓库更新状态。</div>';
+    return;
+  }
+  updateNavVersionBadge(st);
+
+  const mode = st.mode || 'snapshot';
+  const modeLabel = st.mode_label || (mode === 'git' ? 'Git 源码' : mode === 'docker' ? 'Docker 容器' : mode === 'desktop_managed' ? '桌面端托管' : '源码快照');
+  const modeTagCls = mode === 'git' ? 'ok' : (mode === 'desktop_managed' ? 'badge-muted' : 'warn');
+  const localVer = st.short_sha || (st.sha ? String(st.sha).slice(0, 7) : '未知');
+  const localDate = st.date ? String(st.date).replace('T', ' ').slice(0, 19) : '';
+  const hasUpdate = Boolean(st.has_update);
+  const needsRestart = Boolean(st.needs_restart);
+  const canApply = Boolean(st.can_apply);
+  const canRestart = Boolean(st.can_restart);
+  const dirtyFiles = Array.isArray(st.dirty_files) ? st.dirty_files : [];
+  const commits = Array.isArray(st.commits) ? st.commits : [];
+
+  let statusTag = '';
+  if (mode === 'desktop_managed') {
+    statusTag = '<span class="tag badge-muted" style="margin-left:6px">桌面端管理</span>';
+  } else if (needsRestart) {
+    statusTag = '<span class="tag ok" style="margin-left:6px">已更新，待重启生效</span>';
+  } else if (hasUpdate) {
+    const cntTxt = st.behind_count > 0 ? `发现 ${st.behind_count} 个新提交` : '发现新版本';
+    statusTag = `<span class="tag warn" style="margin-left:6px">${esc(cntTxt)}</span>`;
+  } else if (st.checked && !st.error) {
+    statusTag = '<span class="tag ok" style="margin-left:6px">已是最新</span>';
+  }
+
+  let actionButtons = '';
+  if (mode !== 'desktop_managed') {
+    actionButtons += `<button type="button" class="btn" id="btn-ov-update-check" ${_repoUpdateBusy || _repoRestarting ? 'disabled' : ''}>检查仓库更新</button>`;
+  }
+  if (canApply && mode !== 'desktop_managed') {
+    const applyCls = hasUpdate ? 'btn primary' : 'btn';
+    actionButtons += `<button type="button" class="${applyCls}" id="btn-ov-update-apply" ${_repoUpdateBusy || _repoRestarting ? 'disabled' : ''}>立即拉取更新</button>`;
+  }
+  if (needsRestart && canRestart) {
+    actionButtons += `<button type="button" class="btn warn-solid" id="btn-ov-update-restart" ${_repoUpdateBusy || _repoRestarting ? 'disabled' : ''}>重启网关生效</button>`;
+  }
+
+  let extraHtml = '';
+  if (mode === 'desktop_managed') {
+    extraHtml += `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--info-bg);border:1px solid var(--info-border);color:var(--info-text);font-size:12.5px">当前网关由桌面端托管运行，请前往桌面端 <b>「快捷助手 → 检查更新」</b> 一键检测并升级。</div>`;
+  }
+
+  if (mode === 'docker') {
+    const cmd = st.manual_command || 'git pull && docker compose up -d --build';
+    extraHtml += `<div class="upd-cmd-box">
+      <div style="font-size:12px;color:var(--muted)">Docker 容器模式请在宿主机执行：<code class="mono" style="color:var(--text);margin-left:4px">${esc(cmd)}</code></div>
+      <button type="button" class="btn" id="btn-ov-update-copy-cmd" style="padding:4px 10px;font-size:12px">复制命令</button>
+    </div>`;
+  }
+
+  if (mode === 'git') {
+    const checkedAttr = st._autostashChecked ? 'checked' : '';
+    extraHtml += `<div class="row" style="margin-top:10px;gap:12px;font-size:12.5px;color:var(--muted)">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="ov-update-autostash" ${checkedAttr} ${_repoUpdateBusy || _repoRestarting ? 'disabled' : ''} />
+        <span>暂存本地修改后再拉取（git stash）</span>
+      </label>
+      ${dirtyFiles.length ? `<span class="tag warn">检测到 ${dirtyFiles.length} 个本地已修改文件</span>` : ''}
+    </div>`;
+    if (dirtyFiles.length) {
+      extraHtml += `<div style="margin-top:6px;font-size:12px;color:var(--muted)">本地修改：<span class="mono">${esc(dirtyFiles.slice(0, 6).join(', '))}${dirtyFiles.length > 6 ? ' 等' : ''}</span></div>`;
+    }
+  }
+
+  if (st.latest_sha) {
+    const latShort = st.latest_short_sha || String(st.latest_sha).slice(0, 7);
+    const latDate = st.latest_date ? String(st.latest_date).replace('T', ' ').slice(0, 19) : '';
+    extraHtml += `<div style="margin-top:8px;font-size:12.5px;color:var(--muted)">
+      远端最新：<span class="mono" style="color:var(--text)">${esc(latShort)}</span>${st.latest_summary ? ' · ' + esc(st.latest_summary) : ''}${latDate ? ' · ' + esc(latDate) : ''}
+    </div>`;
+  }
+
+  if (commits.length) {
+    extraHtml += `<div class="upd-commits">
+      <div style="font-weight:600;color:var(--text);margin-bottom:2px">待拉取提交（最近 ${commits.length} 条）</div>
+      ${commits.map(c => `<div class="upd-commit-row"><span class="mono" style="color:var(--brand);flex:0 0 auto">${esc(c.sha || '')}</span><span>${esc(c.summary || c.line || '')}</span></div>`).join('')}
+    </div>`;
+  }
+
+  if (st.error) {
+    extraHtml += `<div class="err-box">${esc(st.error)}</div>`;
+  } else if (st.last_message) {
+    const msgColor = st.last_message_kind === 'err' ? 'var(--err)' : (st.last_message_kind === 'warn' ? 'var(--warn-text)' : 'var(--ok-text)');
+    extraHtml += `<div id="ov-update-msg" style="margin-top:8px;font-size:12.5px;color:${msgColor}">${esc(st.last_message)}</div>`;
+  }
+
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div>
+        <strong>版本与仓库更新</strong>
+        <span class="tag ${modeTagCls}" style="margin-left:8px">${esc(modeLabel)}</span>
+        ${statusTag}
+      </div>
+      <div class="row">${actionButtons}</div>
+    </div>
+    <div style="font-size:12.5px;color:var(--muted)">
+      当前版本：<span class="mono" style="color:var(--text)">${esc(localVer)}</span>${st.summary ? ' · ' + esc(st.summary) : ''}${localDate ? ' · ' + esc(localDate) : ''}
+      · 仓库：<span class="mono">${esc(st.repo || 'sumo-yunran/egg-relay')}@${esc(st.branch || 'main')}</span>
+    </div>
+    ${extraHtml}`;
+
+  if ($('ov-update-autostash')) {
+    $('ov-update-autostash').addEventListener('change', (ev) => {
+      if (_repoUpdateState) _repoUpdateState._autostashChecked = Boolean(ev.target.checked);
+    });
+  }
+  if ($('btn-ov-update-check')) {
+    $('btn-ov-update-check').addEventListener('click', run(checkRepoUpdate));
+  }
+  if ($('btn-ov-update-apply')) {
+    $('btn-ov-update-apply').addEventListener('click', run(applyRepoUpdate));
+  }
+  if ($('btn-ov-update-restart')) {
+    $('btn-ov-update-restart').addEventListener('click', run(restartGatewayAfterUpdate));
+  }
+  if ($('btn-ov-update-copy-cmd')) {
+    $('btn-ov-update-copy-cmd').addEventListener('click', run(async () => {
+      const cmd = (st && st.manual_command) || 'git pull && docker compose up -d --build';
+      await copyTextValue(cmd, '已复制 Docker 更新命令');
+    }));
+  }
+}
+
+async function checkRepoUpdate() {
+  if (_repoUpdateBusy || _repoRestarting) return;
+  _repoUpdateBusy = true;
+  renderRepoUpdateBox({ ...(_repoUpdateState || {}), last_message: '正在检查远端仓库更新...', last_message_kind: 'warn' });
+  try {
+    const res = await api('/__gateway/update/check', { method: 'POST' });
+    const prevAuto = _repoUpdateState ? Boolean(_repoUpdateState._autostashChecked) : false;
+    const prevRestart = _repoUpdateState ? Boolean(_repoUpdateState.needs_restart) : false;
+    _repoUpdateState = {
+      ...(_repoUpdateState || {}),
+      ...res,
+      _autostashChecked: prevAuto,
+      needs_restart: prevRestart,
+      last_message: res.message || (res.has_update ? '发现新版本' : '已是最新版本'),
+      last_message_kind: res.error ? 'err' : (res.has_update ? 'warn' : 'ok'),
+    };
+    if (res.error) {
+      toast(res.error, 'err');
+    } else {
+      toast(res.message || '检查完成', 'ok');
+    }
+  } finally {
+    _repoUpdateBusy = false;
+    renderRepoUpdateBox(_repoUpdateState);
+  }
+}
+
+async function applyRepoUpdate() {
+  if (_repoUpdateBusy || _repoRestarting) return;
+  const autoBox = $('ov-update-autostash');
+  const allowAutostash = Boolean(autoBox && autoBox.checked);
+  _repoUpdateBusy = true;
+  renderRepoUpdateBox({ ...(_repoUpdateState || {}), _autostashChecked: allowAutostash, last_message: '正在拉取最新代码并检查依赖，请稍候...', last_message_kind: 'warn' });
+  try {
+    const res = await api('/__gateway/update/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allow_autostash: allowAutostash }),
+    });
+    const statusFresh = await api('/__gateway/update/status').catch(() => null);
+    _repoUpdateState = {
+      ...(_repoUpdateState || {}),
+      ...(statusFresh || {}),
+      ...res,
+      _autostashChecked: allowAutostash,
+      has_update: res.success ? false : Boolean(_repoUpdateState && _repoUpdateState.has_update),
+      commits: res.success ? [] : ((_repoUpdateState && _repoUpdateState.commits) || []),
+      error: res.success ? '' : (res.message || '拉取更新失败'),
+      last_message: res.message || (res.success ? '拉取完成' : '拉取失败'),
+      last_message_kind: res.success ? 'ok' : 'err',
+    };
+    if (res.success) {
+      toast(res.message || '更新拉取成功', 'ok');
+    } else {
+      toast(res.message || '拉取更新失败', 'err');
+    }
+  } finally {
+    _repoUpdateBusy = false;
+    renderRepoUpdateBox(_repoUpdateState);
+  }
+}
+
+async function restartGatewayAfterUpdate() {
+  if (_repoRestarting) return;
+  _repoRestarting = true;
+  renderRepoUpdateBox({ ...(_repoUpdateState || {}), last_message: '正在触发网关重启，请稍候 3~5 秒自动刷新...', last_message_kind: 'warn' });
+  try {
+    const res = await api('/__gateway/update/restart', { method: 'POST' });
+    toast((res && res.message) || '正在重启网关，请稍候自动刷新...', 'ok');
+    await new Promise(r => setTimeout(r, 1800));
+    const deadline = Date.now() + 35000;
+    while (Date.now() < deadline) {
+      try {
+        const probe = await fetch('/__gateway/health', { cache: 'no-store' });
+        if (probe.ok) {
+          toast('网关已恢复，正在刷新页面...', 'ok');
+          location.reload();
+          return;
+        }
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 1200));
+    }
+    _repoRestarting = false;
+    renderRepoUpdateBox({ ...(_repoUpdateState || {}), last_message: '等待重启超时，请手动刷新页面或检查终端状态。', last_message_kind: 'err' });
+  } catch (err) {
+    _repoRestarting = false;
+    renderRepoUpdateBox({ ...(_repoUpdateState || {}), error: (err && err.message) ? err.message : String(err) });
+    throw err;
+  }
+}
+
+if ($('nav-version-badge')) {
+  $('nav-version-badge').addEventListener('click', run(async () => {
+    const tabOv = $('tab-overview');
+    const alreadyOv = tabOv && !tabOv.classList.contains('hidden');
+    if (!alreadyOv) {
+      switchTab('overview');
+    }
+    const updBox = $('ov-update-box');
+    if (updBox && typeof updBox.scrollIntoView === 'function') {
+      updBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    if (alreadyOv && _repoUpdateState && _repoUpdateState.mode !== 'desktop_managed' && !_repoUpdateBusy) {
+      await checkRepoUpdate();
+    }
+  }));
+}
+
 async function loadOverview() {
-  const [h, l, u, acc, tokRes] = await Promise.all([
+  const [h, l, u, acc, tokRes, updRes] = await Promise.all([
     api('/__gateway/health'),
     api('/__gateway/logs?limit=1'),
     api('/__gateway/upstream/status').catch(() => null),
     api('/__gateway/access-info').catch(() => null),
     api('/api/token/?p=0&size=50').catch(() => null),
+    api('/__gateway/update/status').catch(() => null),
   ]);
+  if (updRes) {
+    const prev = _repoUpdateState || {};
+    _repoUpdateState = {
+      ...prev,
+      ...updRes,
+      needs_restart: Boolean(prev.needs_restart),
+      _autostashChecked: Boolean(prev._autostashChecked),
+    };
+    renderRepoUpdateBox(_repoUpdateState);
+  }
   const tokRows = (tokRes && ((tokRes.data && tokRes.data.items) || tokRes.data)) || _tokensCache || [];
   if (tokRows.length) _tokensCache = tokRows;
   renderDirectConnectBox('ov-direct-box', acc, tokRows);

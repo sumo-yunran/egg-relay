@@ -77,7 +77,10 @@ import admin_ui
 import cache_store
 import log_store
 import quota_store
+import repo_updater
 import token_store
+
+_UPDATE_LOCK = asyncio.Lock()
 SEGMENTED_PREFIX = "流式扛截断-"
 
 UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -5661,6 +5664,74 @@ async def gateway_instabox_scheduler_run_once(request: Request) -> Response:
         return JSONResponse({"success": True, "machine_id": eff_mid, "state": m.get("state")})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"success": False, "message": f"触发失败: {exc}"}, status_code=502)
+
+
+@app.get("/__gateway/update/status")
+async def gateway_update_status(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    info = await asyncio.to_thread(repo_updater.get_local_version_info)
+    return JSONResponse({"success": True, "busy": _UPDATE_LOCK.locked(), **info})
+
+
+@app.post("/__gateway/update/check")
+async def gateway_update_check(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "已有更新任务正在执行，请稍后再试"},
+            status_code=409,
+        )
+    async with _UPDATE_LOCK:
+        result = await asyncio.to_thread(repo_updater.check_repo_update)
+    return JSONResponse({"success": not bool(result.get("error")), **result})
+
+
+@app.post("/__gateway/update/apply")
+async def gateway_update_apply(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    raw_body = await request.body()
+    allow_autostash = False
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+        allow_autostash = bool(body.get("allow_autostash", False))
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "已有更新任务正在执行，请稍后再试"},
+            status_code=409,
+        )
+    async with _UPDATE_LOCK:
+        result = await asyncio.to_thread(
+            repo_updater.apply_repo_update,
+            allow_autostash=allow_autostash,
+        )
+    return JSONResponse(result)
+
+
+@app.post("/__gateway/update/restart")
+async def gateway_update_restart(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "仓库更新尚未完成，请稍后再重启"},
+            status_code=409,
+        )
+    ok, msg = repo_updater.schedule_gateway_restart(Path(__file__).resolve())
+    if not ok:
+        return JSONResponse({"success": False, "message": msg}, status_code=400)
+    return JSONResponse({"success": True, "message": "正在重启网关，请稍候 3~5 秒自动刷新..."})
 
 
 @app.delete("/api/token/{token_id}")
