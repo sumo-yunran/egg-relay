@@ -926,16 +926,58 @@ function toast(message, kind = 'ok', options = {}) {
   scheduleToastHide(autoHideMs);
 }
 
+function humanizeClientError(errOrMsg, status) {
+  const raw = typeof errOrMsg === 'string'
+    ? errOrMsg
+    : String((errOrMsg && (errOrMsg.message || (errOrMsg.payload && errOrMsg.payload.message))) || errOrMsg || '');
+  const trimmed = raw.trim();
+  const code = Number(status || (errOrMsg && errOrMsg.status) || 0);
+  const low = trimmed.toLowerCase();
+  const isAbort = (errOrMsg && errOrMsg.name === 'AbortError') || low.includes('aborterror') || low.includes('the user aborted a request') || low.includes('signal is aborted');
+  if (trimmed.includes('；解决方案：')) {
+    return trimmed;
+  }
+  if (isAbort) {
+    return '请求已取消或等待超时；解决方案：请检查网络连接并稍后重试（原始信息：' + (trimmed || 'AbortError') + '）';
+  }
+  if (
+    low.includes('failed to fetch') ||
+    low.includes('networkerror') ||
+    low.includes('network request failed') ||
+    low.includes('load failed') ||
+    low.includes('err_connection')
+  ) {
+    return '无法连接网关服务（网关进程可能未启动、正在重启或当前网络/隧道已断开）；解决方案：请检查终端服务是否正常运行后刷新页面重试（原始信息：' + trimmed + '）';
+  }
+  if (code === 502 || low === 'http 502' || low.includes('502 bad gateway')) {
+    return '网关或反向代理返回 HTTP 502（后端服务未就绪或中途断开）；解决方案：请检查终端网关与本地反代进程状态后刷新重试（原始信息：' + (trimmed || 'HTTP 502') + '）';
+  }
+  if (code === 503 || low === 'http 503' || low.includes('503 service unavailable')) {
+    return '服务暂时不可用（HTTP 503）；解决方案：请稍候数秒重试，或检查终端服务是否正在启动（原始信息：' + (trimmed || 'HTTP 503') + '）';
+  }
+  if (code === 504 || code === 524 || low === 'http 504' || low === 'http 524' || low.includes('504 gateway') || low.includes('gateway time-out')) {
+    const sc = code || (low.includes('524') ? 524 : 504);
+    return '代理或隧道等待网关响应超时（HTTP ' + sc + '）；解决方案：请检查本机网络代理、隧道连通性或服务负载后刷新重试（原始信息：' + (trimmed || ('HTTP ' + sc)) + '）';
+  }
+  if (/<!doctype\s+html|<html\b|<title[\s>]/i.test(trimmed)) {
+    const m = trimmed.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = m ? m[1].replace(/\s+/g, ' ').trim() : ('HTTP ' + (code || '错误'));
+    return '服务端返回异常错误页（' + title + '）；解决方案：请检查终端网关服务、代理或隧道状态后刷新页面重试（原始信息：' + title + '）';
+  }
+  return trimmed || '操作失败；解决方案：请刷新页面或查看诊断日志后重试';
+}
+
 function showErrorToast(errOrMsg, category) {
   if (errOrMsg && typeof errOrMsg === 'object') {
     const payload = errOrMsg.payload || {};
-    toast(errOrMsg.message || payload.message || '操作失败', 'err', {
+    const msg = humanizeClientError(errOrMsg.message || payload.message || '操作失败', errOrMsg.status);
+    toast(msg, 'err', {
       logPath: payload.log_path || '',
       category: category || '',
     });
     return;
   }
-  toast(String(errOrMsg || '操作失败'), 'err', { category: category || '' });
+  toast(humanizeClientError(String(errOrMsg || '操作失败')), 'err', { category: category || '' });
 }
 
 function appendDiagnosticMiniButtons(container, message, logPath) {
@@ -1030,20 +1072,35 @@ async function api(url, opt = {}) {
     const csrf = getCookie('gw_csrf');
     if (csrf) headers.set('X-CSRF-Token', csrf);
   }
-  const r = await fetch(url, {...opt, headers});
+  let r;
+  try {
+    r = await fetch(url, {...opt, headers});
+  } catch (fetchErr) {
+    const err = new Error(humanizeClientError(fetchErr, 0));
+    err.cause = fetchErr;
+    err.status = 0;
+    err.payload = {};
+    throw err;
+  }
   if (r.status === 401) {
     if (url.startsWith('/__gateway/')) { location.href = '/login'; }
-    throw new Error('未登录或管理会话已过期，请重新登录');
+    throw new Error('未登录或管理会话已过期；解决方案：请重新登录管理后台');
   }
   if (!r.ok) {
     let msg = 'HTTP ' + r.status;
     let payload = {};
+    let rawText = '';
     try {
-      const j = await r.json();
+      rawText = await r.text();
+      const j = JSON.parse(rawText);
       payload = j && typeof j === 'object' ? j : {};
       msg = payload.message || (payload.error && payload.error.message) || msg;
-    } catch {}
-    const err = new Error(msg);
+    } catch {
+      if (rawText && rawText.trim()) {
+        msg = rawText.trim().slice(0, 300);
+      }
+    }
+    const err = new Error(humanizeClientError(msg, r.status));
     err.status = r.status;
     err.payload = payload;
     throw err;
@@ -1236,7 +1293,7 @@ async function loadUpstreamKeysInto(listEl) {
       }));
     });
   } catch (err) {
-    listEl.innerHTML = `<div style="font-size:12px;color:var(--err)">读取失败：${esc(err && err.message ? err.message : String(err))}</div>`;
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--err)">读取失败：${esc(humanizeClientError(err))}</div>`;
   }
 }
 
@@ -1557,7 +1614,7 @@ function renderRepoUpdateBox(st) {
   }
 
   if (st.error) {
-    extraHtml += `<div class="err-box">${esc(st.error)}</div>`;
+    extraHtml += `<div class="err-box">${esc(humanizeClientError(st.error))}</div>`;
   } else if (st.last_message) {
     const msgColor = st.last_message_kind === 'err' ? 'var(--err)' : (st.last_message_kind === 'warn' ? 'var(--warn-text)' : 'var(--ok-text)');
     extraHtml += `<div id="ov-update-msg" style="margin-top:8px;font-size:12.5px;color:${msgColor}">${esc(st.last_message)}</div>`;
@@ -1617,7 +1674,7 @@ async function checkRepoUpdate() {
       last_message_kind: res.error ? 'err' : (res.has_update ? 'warn' : 'ok'),
     };
     if (res.error) {
-      toast(res.error, 'err');
+      toast(humanizeClientError(res.error), 'err');
     } else {
       toast(res.message || '检查完成', 'ok');
     }
@@ -1686,7 +1743,7 @@ async function restartGatewayAfterUpdate() {
     renderRepoUpdateBox({ ...(_repoUpdateState || {}), last_message: '等待重启超时，请手动刷新页面或检查终端状态。', last_message_kind: 'err' });
   } catch (err) {
     _repoRestarting = false;
-    renderRepoUpdateBox({ ...(_repoUpdateState || {}), error: (err && err.message) ? err.message : String(err) });
+    renderRepoUpdateBox({ ...(_repoUpdateState || {}), error: humanizeClientError(err) });
     throw err;
   }
 }
@@ -3554,7 +3611,7 @@ async function rotateQuickUrl() {
       $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.protocol ? ` (${d.protocol})` : '') + (d.kv_synced ? ' （已自动同步 CF Worker KV）' : '') + (d.portal_url ? ' （私密入口已同步更新）' : '');
     }
   } catch (err) {
-    const errText = (err && err.message) ? err.message : String(err || '申请临时隧道失败');
+    const errText = humanizeClientError(err || '申请临时隧道失败');
     const explicitLog = (err && err.payload && err.payload.log_path) ? err.payload.log_path : '';
     const m = $('friend-msg');
     if (m) {

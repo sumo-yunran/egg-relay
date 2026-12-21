@@ -4205,5 +4205,169 @@ class RepoUpdaterAndApiTests(unittest.TestCase):
             self.assertIn(marker, html)
 
 
+class TestUnifiedChineseErrorMessages(unittest.TestCase):
+    """验证网关异常翻译、HTML 错误页清洗、非流式异常 502 JSON 与 /v1/models 中文报错。"""
+
+    def test_describe_gateway_exception_covers_common_httpx_errors(self):
+        msg_conn = gateway._describe_gateway_exception(
+            gateway.httpx.ConnectError("All connection attempts failed")
+        )
+        self.assertIn("无法连接本地反代或独立上游", msg_conn)
+        self.assertIn("解决方案：", msg_conn)
+        self.assertIn("（原始信息：", msg_conn)
+
+        msg_to = gateway._describe_gateway_exception(
+            gateway.httpx.ReadTimeout("timed out reading upstream")
+        )
+        self.assertIn("请求等待上游超时", msg_to)
+        self.assertIn("解决方案：", msg_to)
+        self.assertIn("流式扛截断-", msg_to)
+        self.assertIn("（原始信息：", msg_to)
+
+        msg_proxy = gateway._describe_gateway_exception(
+            gateway.httpx.ProxyError("Tunnel connection failed: 502")
+        )
+        self.assertIn("网络代理连接异常", msg_proxy)
+        self.assertIn("解决方案：", msg_proxy)
+        self.assertIn("（原始信息：", msg_proxy)
+
+    def test_html_502_bad_gateway_is_cleaned_and_localized(self):
+        html_502 = (
+            b"<!DOCTYPE html><html><head><title>502 Bad gateway</title></head>"
+            b"<body><h1>Bad gateway</h1><p>Cloudflare edge error</p></body></html>"
+        )
+        localized = gateway._localize_error(html_502, 502)
+        self.assertIsNotNone(localized)
+        obj = json.loads(localized.decode("utf-8"))
+        msg = obj["error"]["message"]
+        self.assertIn("502 Bad Gateway", msg)
+        self.assertIn("解决方案：", msg)
+        self.assertIn("（原始信息：502 Bad gateway）", msg)
+        self.assertNotIn("<!DOCTYPE html>", msg)
+        self.assertNotIn("<body>", msg)
+
+        code, err_type, parsed_msg = gateway._parse_upstream_error(html_502, 502)
+        self.assertEqual(code, 502)
+        self.assertEqual(err_type, "upstream_error")
+        self.assertIn("解决方案：", parsed_msg)
+        self.assertNotIn("<html>", parsed_msg)
+
+    def test_nonstream_proxy_exception_returns_chinese_502_json_and_logs(self):
+        class _BoomClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                raise gateway.httpx.ConnectError("Connection refused (10061)")
+
+        orig_index = gateway._token_index_cached
+        gateway._MODEL_CIRCUIT.clear()
+        gateway._token_index_cached = lambda: {}
+        try:
+            with TestClient(gateway.app, base_url=ADMIN_HOST) as cli:
+                orig_client = gateway._client
+                log_store.clear()
+                gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="err-friend")
+                gateway._client = _BoomClient()
+                try:
+                    r = cli.post(
+                        "/v1/chat/completions",
+                        json={"model": MODEL, "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                        headers={"Authorization": KEY},
+                    )
+                finally:
+                    gateway._client = orig_client
+            self.assertEqual(r.status_code, 502)
+            body = r.json()
+            msg = body["error"]["message"]
+            self.assertEqual(body["error"]["type"], "api_error")
+            self.assertEqual(body["error"]["code"], 502)
+            self.assertIn("无法连接本地反代或独立上游", msg)
+            self.assertIn("解决方案：", msg)
+            self.assertIn("（原始信息：", msg)
+            rows = log_store.query()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], 502)
+            self.assertIn("解决方案：", rows[0]["error_message"])
+        finally:
+            gateway._token_index_cached = orig_index
+
+    def test_list_models_upstream_exception_and_html_error_return_chinese(self):
+        class _FailModelsClient:
+            def __init__(self, mode: str):
+                self.mode = mode
+
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                if self.mode == "exc":
+                    raise gateway.httpx.ReadTimeout("upstream models timeout")
+                return gateway.httpx.Response(
+                    502,
+                    content=b"<!DOCTYPE html><html><head><title>502 Bad gateway</title></head><body>err</body></html>",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+
+        orig_index = gateway._token_index_cached
+        gateway._token_index_cached = lambda: {}
+        try:
+            with TestClient(gateway.app, base_url=ADMIN_HOST) as cli:
+                orig_client = gateway._client
+                gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="models-friend")
+                try:
+                    gateway._client = _FailModelsClient("exc")
+                    r_exc = cli.get("/v1/models", headers={"Authorization": KEY})
+                    gateway._client = _FailModelsClient("html")
+                    r_html = cli.get("/v1/models", headers={"Authorization": KEY})
+                finally:
+                    gateway._client = orig_client
+
+            self.assertEqual(r_exc.status_code, 502)
+            msg_exc = r_exc.json()["error"]["message"]
+            self.assertIn("请求等待上游超时", msg_exc)
+            self.assertIn("解决方案：", msg_exc)
+            self.assertIn("（原始信息：", msg_exc)
+
+            self.assertEqual(r_html.status_code, 502)
+            msg_html = r_html.json()["error"]["message"]
+            self.assertIn("502 Bad Gateway", msg_html)
+            self.assertIn("解决方案：", msg_html)
+            self.assertNotIn("<html>", msg_html)
+        finally:
+            gateway._token_index_cached = orig_index
+
+    def test_admin_ui_humanizes_browser_fetch_errors(self):
+        import re as _re
+        import shutil as _shutil
+        import subprocess as _subprocess
+
+        html_ui = gateway.admin_ui.ADMIN_HTML
+        for marker in (
+            "function humanizeClientError",
+            "failed to fetch",
+            "无法连接网关服务",
+            "解决方案：",
+        ):
+            self.assertIn(marker, html_ui)
+
+        node = _shutil.which("node")
+        if node:
+            for label, page_html in (
+                ("admin_ui", gateway.admin_ui.ADMIN_HTML),
+                ("login_html", gateway.LOGIN_HTML),
+                ("my_quota_html", gateway.MY_QUOTA_HTML),
+            ):
+                scripts = _re.findall(r"<script[^>]*>([\s\S]*?)</script>", page_html, _re.IGNORECASE)
+                for idx, script in enumerate(scripts):
+                    js_file = _tmp_path(f"{label}_{idx}.js")
+                    js_file.write_text(script, encoding="utf-8")
+                    proc = _subprocess.run(
+                        [node, "--check", str(js_file)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"node --check failed for {label}[{idx}]: {proc.stderr or proc.stdout}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
