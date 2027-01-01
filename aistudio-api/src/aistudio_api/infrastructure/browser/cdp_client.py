@@ -131,6 +131,13 @@ def read_cookies(
     return _filter(raw, domains)
 
 
+def _domain_matches(cookie_domain: str, target_domain: str) -> bool:
+    """Cookie 域名与目标域精确匹配，或是其子域（避免子串误匹配）。"""
+    dom = cookie_domain.strip().lower().lstrip(".")
+    target = target_domain.strip().lower().lstrip(".")
+    return bool(dom and target and (dom == target or dom.endswith("." + target)))
+
+
 def _filter(
     raw: list[dict[str, Any]], domains: tuple[str, ...]
 ) -> list[dict[str, Any]]:
@@ -139,7 +146,7 @@ def _filter(
     seen: set[str] = set()
     for c in raw:
         dom = str(c.get("domain") or "").lower()
-        if not any(d in dom for d in domains):
+        if not any(_domain_matches(dom, d) for d in domains):
             continue
         key = f"{c.get('name')}|{c.get('domain')}|{c.get('path')}"
         if key in seen:

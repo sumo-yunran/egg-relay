@@ -6,7 +6,7 @@
 2. 远程无头模式（remote）：在无 `DISPLAY` / Docker / Linux VPS 环境下使用
    `--headless=new`，通过 HTTP 截图 + 鼠标键盘输入接口把页面画面映射到控制台弹窗内交互登录；
 3. 后台自动检测与定期保活：复用同一个持久化 `browser_profile`，当号池为空、
-   出现 `session_expired` 或无 429 冷却且距上次同步达到周期（默认 90 分钟）时，
+   出现 `session_expired` 或无账号级受限且距上次同步达到周期（默认 25 分钟）时，
    自动在后台以无头方式刷新页面并重新抓取最新 Cookie 导入号池。
 """
 
@@ -42,8 +42,8 @@ logger = get_logger("embedded_browser")
 AI_STUDIO_URL = "https://aistudio.google.com/"
 CANVAS_WIDTH = 1280
 CANVAS_HEIGHT = 820
-DEFAULT_KEEPALIVE_INTERVAL_MINUTES = 90
-MIN_KEEPALIVE_INTERVAL_MINUTES = 30
+DEFAULT_KEEPALIVE_INTERVAL_MINUTES = 25
+MIN_KEEPALIVE_INTERVAL_MINUTES = 10
 MAX_KEEPALIVE_INTERVAL_MINUTES = 720
 _DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
 _CORE_SESSION_COOKIES = ("__Secure-1PSID", "SID", "__Secure-3PSID")
@@ -378,6 +378,18 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _cleanup_stale_profile_locks(profile_dir: Path) -> list[str]:
+    """清理上一次异常退出残留的 Chromium 单实例锁文件/符号链接。"""
+    removed: list[str] = []
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p = profile_dir / name
+        if os.path.lexists(str(p)):
+            with contextlib.suppress(OSError):
+                p.unlink()
+                removed.append(name)
+    return removed
+
+
 def _default_config_state() -> dict[str, Any]:
     return {
         "keepalive_enabled": True,
@@ -681,6 +693,9 @@ class EmbeddedBrowserManager:
         start_url: str,
     ) -> subprocess.Popen[bytes]:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        stale_locks = _cleanup_stale_profile_locks(self.profile_dir)
+        if stale_locks:
+            logger.debug("已清理内置浏览器残留锁文件: %s", ", ".join(stale_locks))
         cmd = build_browser_command(
             exe,
             port=port,
@@ -977,10 +992,19 @@ class EmbeddedBrowserManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._monitor_task
         self._monitor_task = None
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    cdp_client._call(self._ws, "Browser.close", None, 999998),
+                    timeout=2.0,
+                )
         await self._close_ws()
         proc = self._proc
         self._proc = None
         self._port = 0
+        if proc is not None and proc.poll() is None and callable(getattr(proc, "wait", None)):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(proc.wait, timeout=3.0)
         self._terminate_proc(proc)
 
     async def stop(self) -> dict[str, Any]:
@@ -1346,7 +1370,7 @@ class EmbeddedBrowserManager:
         accounts = account_service.list_accounts()
         server_empty = len(accounts) == 0
         has_expired = False
-        has_cooldown = False
+        has_account_restriction = False
         if rotator is not None:
             for acc in accounts:
                 st = rotator.get_account_stats(acc.id)
@@ -1354,16 +1378,16 @@ class EmbeddedBrowserManager:
                     continue
                 if bool(getattr(st, "session_expired", False)):
                     has_expired = True
-                daily_models = getattr(st, "daily_models", None) or {}
-                if float(getattr(st, "restricted_until", 0.0) or 0.0) > now or any(
-                    float(getattr(m, "cooldown_until", 0.0) or 0.0) > now
-                    for m in daily_models.values()
-                ):
-                    has_cooldown = True
+                if float(getattr(st, "restricted_until", 0.0) or 0.0) > now:
+                    has_account_restriction = True
 
         interval_sec = clamp_keepalive_interval(state.get("keepalive_interval_minutes")) * 60
         last_sync_at = float(state.get("last_sync_at") or 0.0)
-        proactive_due = (not has_cooldown) and last_sync_at > 0 and (now - last_sync_at >= interval_sec)
+        proactive_due = (
+            (not has_account_restriction)
+            and last_sync_at > 0
+            and (now - last_sync_at >= interval_sec)
+        )
 
         if not (server_empty or has_expired or proactive_due):
             return False, "up_to_date"

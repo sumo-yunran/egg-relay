@@ -132,16 +132,18 @@ def test_keepalive_config_persistence_and_clamping(tmp_path, monkeypatch):
     initial = manager.get_status()
     assert initial["keepalive_enabled"] is True
     assert initial["keepalive_interval_minutes"] == DEFAULT_KEEPALIVE_INTERVAL_MINUTES
-    assert initial["keepalive_interval_minutes"] == 90
+    assert DEFAULT_KEEPALIVE_INTERVAL_MINUTES == 25
+    assert MIN_KEEPALIVE_INTERVAL_MINUTES == 10
+    assert initial["keepalive_interval_minutes"] == 25
 
-    status_low = manager.set_keepalive_config(interval_minutes=10)
+    status_low = manager.set_keepalive_config(interval_minutes=5)
     assert status_low["keepalive_interval_minutes"] == MIN_KEEPALIVE_INTERVAL_MINUTES
-    assert status_low["keepalive_interval_minutes"] == 30
+    assert status_low["keepalive_interval_minutes"] == 10
 
     config_path = tmp_path / "embedded_browser.json"
     assert config_path.is_file()
     saved_low = json.loads(config_path.read_text(encoding="utf-8"))
-    assert saved_low["keepalive_interval_minutes"] == 30
+    assert saved_low["keepalive_interval_minutes"] == 10
 
     status_high = manager.set_keepalive_config(interval_minutes=9999)
     assert status_high["keepalive_interval_minutes"] == MAX_KEEPALIVE_INTERVAL_MINUTES
@@ -232,7 +234,7 @@ def test_keepalive_skips_during_cooldown_and_triggers_when_due(tmp_path, monkeyp
         assert res == {"skipped": True, "reason": "up_to_date"}
         refresh.assert_not_awaited()
 
-        # 2) 存在冷却剩余 > 0 且上次同步超时 -> 仍跳过，且绝不误清冷却
+        # 2) 账号级受限 restricted_until > now 且上次同步超时 -> 仍跳过，且绝不误清受限/模型冷却
         manager, service, rotator, refresh = _make_keepalive_fixture(
             tmp_path,
             monkeypatch,
@@ -258,6 +260,30 @@ def test_keepalive_skips_during_cooldown_and_triggers_when_due(tmp_path, monkeyp
         assert model_stats.cooldown_until == cooldown_before
         assert model_stats.cooldown_until > time.time()
         assert stats.get_cooldown_remaining() > 0
+
+        # 2b) 仅单模型日配额 429 冷却（restricted_until == 0.0）且到期 -> 仍触发定时保活，且保留模型冷却
+        manager, service, rotator, refresh = _make_keepalive_fixture(
+            tmp_path,
+            monkeypatch,
+            "model_cooldown_only",
+            account_ids=("acc_model_cd",),
+            last_sync_age=7200,
+        )
+        stats = rotator.get_account_stats("acc_model_cd")
+        assert stats is not None
+        stats.restricted_until = 0.0
+        model_stats = stats.get_model_daily("gemini-2.5-pro")
+        model_stats.cooldown_until = time.time() + 3600
+        cooldown_before = model_stats.cooldown_until
+
+        res = await manager.run_keepalive_tick(service, rotator, client)
+        assert res["skipped"] is False
+        assert res["imported_count"] == 1
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["trigger"] == "定时保活"
+        assert stats.restricted_until == 0.0
+        assert model_stats.cooldown_until == cooldown_before
+        assert model_stats.cooldown_until > time.time()
 
         # 3) 无冷却且上次同步超时 -> 自动触发无头续期同步
         manager, service, rotator, refresh = _make_keepalive_fixture(
@@ -321,6 +347,114 @@ def test_keepalive_skips_during_cooldown_and_triggers_when_due(tmp_path, monkeyp
         refresh.assert_not_awaited()
 
     asyncio.run(_run())
+
+
+def test_stop_locked_sends_browser_close_and_waits_before_terminate(monkeypatch):
+    """_stop_locked 必须先发 CDP Browser.close 并等待进程退出，再兜底 _terminate_proc。"""
+    manager = EmbeddedBrowserManager()
+    events: list[str] = []
+    cdp_calls: list[tuple[object, str, object, int]] = []
+
+    class _FakeProc:
+        pid = 7777
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            events.append(f"wait:{timeout}")
+            return 0
+
+    class _FakeWS:
+        async def close(self):
+            events.append("ws_close")
+
+    async def _fake_cdp_call(ws, method, params, seq):
+        cdp_calls.append((ws, method, params, seq))
+        events.append(f"cdp:{method}")
+        return {}
+
+    monkeypatch.setattr(eb.cdp_client, "_call", _fake_cdp_call)
+    monkeypatch.setattr(manager, "_terminate_proc", lambda proc: events.append("terminate"))
+    ws = _FakeWS()
+    proc = _FakeProc()
+    manager._ws = ws
+    manager._ws_url = "ws://127.0.0.1:9/p"
+    manager._proc = proc
+    manager._port = 9333
+
+    asyncio.run(manager._stop_locked())
+
+    assert cdp_calls == [(ws, "Browser.close", None, 999998)]
+    assert "cdp:Browser.close" in events
+    assert events.index("cdp:Browser.close") < events.index("ws_close") < events.index("wait:3.0") < events.index("terminate")
+    assert manager._ws is None
+    assert manager._proc is None
+    assert manager._port == 0
+
+
+def test_cleanup_stale_profile_locks_removes_singleton_locks_only(tmp_path):
+    """启动前只清理 Chromium 单实例锁文件/符号链接，普通 profile 文件必须保留。"""
+    profile_dir = tmp_path / "profile"
+    profile_dir.mkdir()
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        (profile_dir / name).write_text("stale", encoding="utf-8")
+    (profile_dir / ".profile_ready").write_text("ready", encoding="utf-8")
+    (profile_dir / "Default").mkdir()
+    (profile_dir / "Default" / "Cookies").write_text("sqlite", encoding="utf-8")
+
+    removed = eb._cleanup_stale_profile_locks(profile_dir)
+
+    assert set(removed) == {"SingletonLock", "SingletonSocket", "SingletonCookie"}
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        assert not eb.os.path.lexists(str(profile_dir / name))
+    assert (profile_dir / ".profile_ready").read_text(encoding="utf-8") == "ready"
+    assert (profile_dir / "Default" / "Cookies").read_text(encoding="utf-8") == "sqlite"
+    assert eb._cleanup_stale_profile_locks(profile_dir) == []
+
+
+def test_cdp_filter_exact_domain_suffix_matching():
+    """CDP Cookie 域名过滤必须精确匹配域名或子域，拒绝子串伪造域名。"""
+    from aistudio_api.infrastructure.browser import cdp_client
+
+    kept_domains = (
+        ".google.com",
+        "accounts.google.com",
+        "aistudio.google.com",
+        "lh3.googleusercontent.com",
+    )
+    rejected_domains = (
+        "evilgoogle.com",
+        "google.com.evil.org",
+        "notgoogleusercontent.com",
+    )
+    raw = [
+        {
+            "name": f"c{i}",
+            "value": "v",
+            "domain": dom,
+            "path": "/",
+            "expires": 0,
+            "hostOnly": dom.startswith(".") is False,
+            "httpOnly": False,
+            "sameSite": "no_restriction",
+            "secure": True,
+        }
+        for i, dom in enumerate(kept_domains + rejected_domains)
+    ]
+
+    filtered = cdp_client._filter(raw, ("google.com", "googleusercontent.com"))
+    kept = {c["domain"] for c in filtered}
+    assert kept == set(kept_domains)
+    assert kept.isdisjoint(rejected_domains)
+    assert len(filtered) == len(kept_domains)
+
+    assert cdp_client._domain_matches(".google.com", "google.com") is True
+    assert cdp_client._domain_matches("accounts.google.com", ".google.com") is True
+    assert cdp_client._domain_matches("evilgoogle.com", "google.com") is False
+    assert cdp_client._domain_matches("google.com.evil.org", "google.com") is False
+    assert cdp_client._domain_matches("notgoogleusercontent.com", "googleusercontent.com") is False
+    assert cdp_client._domain_matches("", "google.com") is False
 
 
 def test_embedded_browser_http_routes(tmp_path, monkeypatch):
@@ -819,7 +953,7 @@ def test_desktop_external_keepalive_skips_dbsc_rotate_and_defers_purge(tmp_path,
 def test_headless_retry_logout_not_suppressed_and_model_cooldown_preserved(
     tmp_path, monkeypatch
 ):
-    """二次重试检测到登出必须抛出异常不被 suppress 吞掉，且单模型 429 冷却跳过定时保活。"""
+    """二次重试检测到登出必须抛出异常不被 suppress 吞掉；单模型 429 冷却不阻塞定时保活且被保留。"""
     import types
     import pytest
 
@@ -847,6 +981,7 @@ def test_headless_retry_logout_not_suppressed_and_model_cooldown_preserved(
     assert st is not None
     st.restricted_until = 0.0
     st.get_model_daily("gemini-helium").cooldown_until = time.time() + 1800
+    cooldown_before = st.get_model_daily("gemini-helium").cooldown_until
 
     mgr_cd = EmbeddedBrowserManager()
     mgr_cd._save_state(
@@ -860,8 +995,49 @@ def test_headless_retry_logout_not_suppressed_and_model_cooldown_preserved(
     mock_refresh = AsyncMock(return_value={"imported_count": 1})
     monkeypatch.setattr(mgr_cd, "_headless_refresh_and_import", mock_refresh)
     cd_res = asyncio.run(mgr_cd.run_keepalive_tick(service, rotator, None))
-    assert cd_res == {"skipped": True, "reason": "up_to_date"}
-    mock_refresh.assert_not_awaited()
+    assert cd_res["skipped"] is False
+    assert cd_res["imported_count"] == 1
+    mock_refresh.assert_awaited_once()
+    assert mock_refresh.await_args.kwargs["trigger"] == "定时保活"
+    assert st.restricted_until == 0.0
+    assert st.get_model_daily("gemini-helium").cooldown_until == cooldown_before
+    assert st.get_model_daily("gemini-helium").cooldown_until > time.time()
+
+    # 定时保活重导 Cookie 时不得清除单模型日配额冷却（仅账号级受限才跳过 proactive）
+    from aistudio_api.infrastructure.account import cookie_parser as _cookie_parser
+
+    monkeypatch.setattr(
+        _cookie_parser,
+        "probe_google_accounts_infinite",
+        AsyncMock(
+            return_value=[
+                {
+                    "auth_user": "0",
+                    "email": "mc@example.test",
+                    "status_code": 200,
+                }
+            ]
+        ),
+    )
+    snap_res = asyncio.run(
+        mgr_cd._import_cookies_snapshot(
+            [
+                {"name": "SID", "value": "sid1", "domain": ".google.com", "path": "/"},
+                {"name": "SAPISID", "value": "sap1", "domain": ".google.com", "path": "/"},
+            ],
+            account_service=service,
+            rotator=rotator,
+            client=None,
+            trigger="定时保活",
+        )
+    )
+    assert snap_res["imported_count"] == 1
+    assert snap_res["accounts"][0]["id"] == acc.id
+    st_after = rotator.get_account_stats(acc.id)
+    assert st_after is not None
+    assert st_after.restricted_until == 0.0
+    assert st_after.get_model_daily("gemini-helium").cooldown_until == cooldown_before
+    assert st_after.get_model_daily("gemini-helium").cooldown_until > time.time()
 
     mgr_lo = EmbeddedBrowserManager()
 
