@@ -1459,6 +1459,167 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             gateway._client = orig_client
             gateway.quota_store.consume = orig_consume
 
+    def test_per_key_cache_switch(self):
+        gateway.cache_store.clear()
+        gateway.token_store.clear()
+        gateway._ADMIN_SESSIONS["ut-cache-toggle"] = time.time() + 3600
+        adm = TestClient(gateway.app, base_url=ADMIN_HOST)
+        adm.cookies.set("gw_admin", "ut-cache-toggle", domain="admin.example.com")
+        orig_client = gateway._client
+        orig_consume = gateway.quota_store.consume
+        consumed: list[tuple[str, str]] = []
+        gateway.quota_store.consume = lambda k, m: consumed.append((k, m))
+        try:
+            # 1. 新建密钥默认 allow_cache=True，支持设置关闭与快捷切换
+            k_on = adm.post("/api/token/", json={"name": "cache-on-key"}).json()["data"]
+            self.assertTrue(k_on["allow_cache"])
+            full_on = "sk-" + k_on["key"]
+
+            k_off = adm.post("/api/token/", json={"name": "cache-off-key"}).json()["data"]
+            self.assertTrue(k_off["allow_cache"])
+            tid_off = k_off["id"]
+            full_off = "sk-" + k_off["key"]
+
+            # 预先为两个密钥写入缓存，关闭 k_off 的缓存时应仅清空 k_off 的旧缓存
+            gateway.cache_store.save(full_on, "gemini-4-hydrogen", "cached-on")
+            gateway.cache_store.save(full_off, "gemini-4-hydrogen", "cached-off")
+            self.assertIsNotNone(gateway.cache_store.peek(full_on, "gemini-4-hydrogen"))
+            self.assertIsNotNone(gateway.cache_store.peek(full_off, "gemini-4-hydrogen"))
+
+            updated = adm.post(
+                f"/api/token/{tid_off}/settings",
+                json={"allow_cache": False},
+            ).json()["data"]
+            self.assertFalse(updated["allow_cache"])
+            self.assertIsNone(gateway.cache_store.peek(full_off, "gemini-4-hydrogen"))
+            self.assertIsNotNone(gateway.cache_store.peek(full_on, "gemini-4-hydrogen"))
+
+            # 2. /v1/models 隐藏 allow_cache=False 密钥的 -缓存 变体，allow_cache=True 正常保留
+            gateway._client = _FakeClient(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": "gemini-4-hydrogen", "object": "model"},
+                        {"id": "抗截断-gemini-4-hydrogen", "object": "model"},
+                    ],
+                },
+                status=200,
+            )
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            m_off = [
+                m["id"]
+                for m in client.get(
+                    "/v1/models",
+                    headers={"Authorization": f"Bearer {full_off}"},
+                ).json()["data"]
+            ]
+            self.assertIn("gemini-4-hydrogen", m_off)
+            self.assertIn("查询额度", m_off)
+            self.assertNotIn("gemini-4-hydrogen-缓存", m_off)
+
+            m_on = [
+                m["id"]
+                for m in client.get(
+                    "/v1/models",
+                    headers={"Authorization": f"Bearer {full_on}"},
+                ).json()["data"]
+            ]
+            self.assertIn("gemini-4-hydrogen-缓存", m_on)
+
+            # 3. 关闭缓存的密钥调用非流式/流式均不写缓存，但正常扣减配额与记录日志；武装缓存也不触发重放
+            gateway.cache_store.save(full_off, "gemini-4-hydrogen", "stale-armed")
+            gateway.cache_store.arm(full_off, "gemini-4-hydrogen")
+            gateway._client = _FakeClient(
+                {
+                    "id": "cmpl-ns",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "fresh-nonstream"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                },
+                status=200,
+            )
+            r_ns = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_off}"},
+                json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_ns.status_code, 200)
+            self.assertEqual(r_ns.json()["choices"][0]["message"]["content"], "fresh-nonstream")
+            self.assertIn((full_off, "gemini-4-hydrogen"), consumed)
+            # 未覆写为 fresh-nonstream（只保留之前手动塞进去用于测 arm 绕过的旧值）
+            self.assertEqual(
+                (gateway.cache_store.peek(full_off, "gemini-4-hydrogen") or {}).get("text"),
+                "stale-armed",
+            )
+            gateway.cache_store.clear(api_key=full_off)
+
+            gateway._client = _FakeClient(
+                {},
+                chunks=[
+                    b'data: {"id":"cmpl-st","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"fresh-stream"},"finish_reason":null}]}\n\n',
+                    b'data: {"id":"cmpl-st","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}\n\n',
+                    b"data: [DONE]\n\n",
+                ],
+                stream_status=200,
+            )
+            r_st = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_off}"},
+                json={"model": "gemini-4-hydrogen", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_st.status_code, 200)
+            self.assertIn("fresh-stream", r_st.text)
+            self.assertIsNone(gateway.cache_store.peek(full_off, "gemini-4-hydrogen"))
+
+            # 4. 强行调用 <model>-缓存 时：allow_cache=False 返回 403，allow_cache=True 正常回放
+            r_cache_deny = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_off}"},
+                json={"model": "gemini-4-hydrogen-缓存", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_cache_deny.status_code, 403)
+            self.assertEqual(r_cache_deny.json()["error"]["type"], "permission_error")
+
+            r_cache_ok = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_on}"},
+                json={"model": "gemini-4-hydrogen-缓存", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_cache_ok.status_code, 200)
+            self.assertEqual(r_cache_ok.json()["choices"][0]["message"]["content"], "cached-on")
+
+            # 5. toggle-cache 路由可来回切换，/__gateway/my-quota、查询额度与管理台 UI 均同步反映
+            my_off = client.post("/__gateway/my-quota", json={"key": full_off}).json()
+            self.assertFalse(my_off["allow_cache"])
+
+            q_off = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_off}"},
+                json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
+            )
+            self.assertEqual(q_off.status_code, 200)
+            self.assertIn("关闭（不保存响应缓存）", q_off.json()["choices"][0]["message"]["content"])
+
+            toggled_on = adm.post(f"/api/token/{tid_off}/toggle-cache").json()["data"]
+            self.assertTrue(toggled_on["allow_cache"])
+            gateway.cache_store.save(full_off, "gemini-4-hydrogen", "after-re-enable")
+            toggled_off = adm.post(f"/api/token/{tid_off}/toggle-cache").json()["data"]
+            self.assertFalse(toggled_off["allow_cache"])
+            self.assertIsNone(gateway.cache_store.peek(full_off, "gemini-4-hydrogen"))
+
+            self.assertIn('id="set-tok-cache"', gateway.admin_ui.ADMIN_HTML)
+            self.assertIn("响应缓存", gateway.admin_ui.ADMIN_HTML)
+        finally:
+            gateway.cache_store.clear()
+            gateway._client = orig_client
+            gateway.quota_store.consume = orig_consume
+
 
 class TestOpenSourceOutOfBox(unittest.TestCase):
     """验证面向开源用户的 IP 直连管理、后缀规范化与缺失 cloudflared 容错。"""

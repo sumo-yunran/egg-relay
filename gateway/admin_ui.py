@@ -454,10 +454,14 @@ ADMIN_HTML = r"""<!doctype html>
       </div>
       <button type="button" class="btn" id="btn-set-open-models">配置模型开关…</button>
     </div>
-    <div class="row" style="gap:16px;margin-bottom:6px">
+    <div class="row" style="gap:16px;margin-bottom:6px;flex-wrap:wrap">
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="set-tok-search" />
         <span>允许联网搜索</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer" title="关闭后该密钥不保存响应正文缓存、隐藏 -缓存 模型并清空该密钥旧缓存">
+        <input type="checkbox" id="set-tok-cache" />
+        <span>响应缓存</span>
       </label>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer" title="开启后连续 503/502 等报错将自动冷却该模型 5 分钟；关闭后不锁定模型">
         <input type="checkbox" id="set-tok-error-cooldown" />
@@ -1954,6 +1958,9 @@ async function loadTokens() {
     const cooldownTag = t.error_cooldown === false
       ? ` <span class="tag badge-muted" title="已关闭连续报错自动冷却（不锁定模型）">免错误冷却</span>`
       : '';
+    const cacheTag = t.allow_cache === false
+      ? ` <span class="tag badge-muted" title="已关闭响应缓存（不落库且隐藏 -缓存 模型）">关闭缓存</span>`
+      : '';
     const purposeHtml = t.purpose
       ? `<div style="margin-top:4px"><span class="tag badge-muted" title="用途说明">${esc(t.purpose)}</span></div>`
       : '';
@@ -1961,7 +1968,7 @@ async function loadTokens() {
     <tr>
       <td><b>${esc(t.name)}</b>${purposeHtml}</td>
       <td class="mono">${esc(fullKey)}</td>
-      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${inTokTag}${modelTag}${cooldownTag}</div></td>
+      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${inTokTag}${modelTag}${cacheTag}${cooldownTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
         <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
@@ -2034,6 +2041,7 @@ function buildCopyText() {
   }
   if (includeMeta) {
     const searchStr = token.allow_web_search !== false ? '允许联网搜索' : '禁止联网搜索';
+    const cacheStr = token.allow_cache !== false ? '响应缓存: 开启' : '响应缓存: 关闭';
     const cooldownStr = token.error_cooldown !== false ? '错误过多冷却: 开启' : '错误过多冷却: 关闭';
     const expStr = token.expires_at
       ? `${fmtTime(token.expires_at)}（周期 ${formatDurationSeconds(token.ttl_seconds)}，${expireActionLabel(token.expire_action)}）`
@@ -2045,7 +2053,7 @@ function buildCopyText() {
     const modelPart = token.model_mode === 'whitelist'
       ? ` · 可用模型: 仅限 ${(token.allowed_models || []).length} 个`
       : ' · 可用模型: 全放开';
-    lines.push(`权限与有效期: ${searchStr} · ${cooldownStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}${inTokPart}`);
+    lines.push(`权限与有效期: ${searchStr} · ${cacheStr} · ${cooldownStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}${inTokPart}`);
   }
   if (includeQuota && quotaSummary) {
     const defVal = quotaSummary.default;
@@ -2070,7 +2078,8 @@ function buildCopyText() {
     }
   }
   if (includeMy) {
-    lines.push(`自助查额度与用法: 浏览器打开 ${baseRoot}/my 输入上方 sk- 密钥可查剩余次数与冷却状态；或在客户端填 Base URL（${selectedApiUrl}）与密钥后，选「查询额度」发任意消息；「-缓存」后缀模型可免费取回上次回复`);
+    const cacheTip = token.allow_cache !== false ? '；「-缓存」后缀模型可免费取回上次回复' : '';
+    lines.push(`自助查额度与用法: 浏览器打开 ${baseRoot}/my 输入上方 sk- 密钥可查剩余次数与冷却状态；或在客户端填 Base URL（${selectedApiUrl}）与密钥后，选「查询额度」发任意消息${cacheTip}`);
   }
   return lines.join('\n');
 }
@@ -2169,6 +2178,7 @@ function openTokenSettingsModal(tokenId) {
     actSel.value = t.expire_action || 'delete';
   }
   $('set-tok-search').checked = t.allow_web_search !== false;
+  if ($('set-tok-cache')) $('set-tok-cache').checked = t.allow_cache !== false;
   if ($('set-tok-error-cooldown')) $('set-tok-error-cooldown').checked = t.error_cooldown !== false;
   $('set-tok-enabled').checked = t.status === 1;
   if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
@@ -2223,6 +2233,7 @@ $('btn-set-save').addEventListener('click', run(async () => {
     purpose: $('set-tok-purpose') ? $('set-tok-purpose').value.trim() : '',
     expire_action: $('set-tok-expire-action').value || 'delete',
     allow_web_search: $('set-tok-search').checked,
+    allow_cache: $('set-tok-cache') ? $('set-tok-cache').checked : true,
     error_cooldown: $('set-tok-error-cooldown') ? $('set-tok-error-cooldown').checked : true,
     status: $('set-tok-enabled').checked ? 1 : 2,
     reset_timer: $('set-tok-reset-timer').checked,

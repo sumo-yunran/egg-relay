@@ -198,10 +198,16 @@ def normalize_error_cooldown(val: object, *, default: bool = True) -> bool:
     return default
 
 
+def normalize_allow_cache(val: object, *, default: bool = True) -> bool:
+    """规范化单密钥「响应缓存」开关（默认开启）。"""
+    return normalize_error_cooldown(val, default=default)
+
+
 def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out = dict(it)
     out["purpose"] = normalize_purpose(out.get("purpose"))
     out.setdefault("allow_web_search", True)
+    out["allow_cache"] = normalize_allow_cache(out.get("allow_cache"), default=True)
     out["error_cooldown"] = normalize_error_cooldown(
         out.get("error_cooldown"), default=True
     )
@@ -453,6 +459,7 @@ def create(
     expires_at: object = None,
     expire_action: object = "delete",
     allow_web_search: bool = True,
+    allow_cache: bool = True,
     error_cooldown: bool = True,
     max_concurrency: object = None,
     rate_limit_count: object = None,
@@ -478,6 +485,7 @@ def create(
             "key": secrets.token_hex(24),
             "status": 1,
             "allow_web_search": bool(allow_web_search),
+            "allow_cache": normalize_allow_cache(allow_cache, default=True),
             "error_cooldown": normalize_error_cooldown(error_cooldown, default=True),
             "created_at": cur_ts,
             "ttl_seconds": ttl,
@@ -505,6 +513,7 @@ def update(
     expires_at: object = _UNSET,
     expire_action: object = _UNSET,
     allow_web_search: object = _UNSET,
+    allow_cache: object = _UNSET,
     error_cooldown: object = _UNSET,
     status: object = _UNSET,
     max_concurrency: object = _UNSET,
@@ -533,6 +542,11 @@ def update(
                 it["expire_action"] = normalize_expire_action(expire_action)
             if allow_web_search is not _UNSET and isinstance(allow_web_search, bool):
                 it["allow_web_search"] = allow_web_search
+            if allow_cache is not _UNSET:
+                it["allow_cache"] = normalize_allow_cache(
+                    allow_cache,
+                    default=normalize_allow_cache(it.get("allow_cache"), default=True),
+                )
             if error_cooldown is not _UNSET:
                 it["error_cooldown"] = normalize_error_cooldown(
                     error_cooldown,
@@ -639,6 +653,7 @@ def seed_for_test(
     max_input_tokens: int | None = None,
     model_mode: str = "all",
     allowed_models: list[str] | None = None,
+    allow_cache: bool = True,
     error_cooldown: bool = True,
 ) -> dict[str, Any]:
     load()
@@ -664,6 +679,7 @@ def seed_for_test(
                 it["max_input_tokens"] = _as_optional_limit(max_input_tokens)
                 it["model_mode"] = normalize_model_mode(model_mode)
                 it["allowed_models"] = normalize_allowed_models(allowed_models)
+                it["allow_cache"] = normalize_allow_cache(allow_cache, default=True)
                 it["error_cooldown"] = normalize_error_cooldown(error_cooldown, default=True)
                 _persist()
                 return _format_token(it)
@@ -676,6 +692,7 @@ def seed_for_test(
             "key": raw,
             "status": status,
             "allow_web_search": True,
+            "allow_cache": normalize_allow_cache(allow_cache, default=True),
             "error_cooldown": normalize_error_cooldown(error_cooldown, default=True),
             "created_at": cur_ts,
             "ttl_seconds": ttl,
@@ -711,6 +728,18 @@ def toggle_web_search(token_id: int) -> dict[str, Any] | None:
         for it in _TOKENS:
             if it.get("id") == token_id:
                 it["allow_web_search"] = not bool(it.get("allow_web_search", True))
+                _persist()
+                return _format_token(it)
+    return None
+
+
+def toggle_cache(token_id: int) -> dict[str, Any] | None:
+    sweep_expired()
+    with _LOCK:
+        for it in _TOKENS:
+            if it.get("id") == token_id:
+                cur = normalize_allow_cache(it.get("allow_cache"), default=True)
+                it["allow_cache"] = not cur
                 _persist()
                 return _format_token(it)
     return None

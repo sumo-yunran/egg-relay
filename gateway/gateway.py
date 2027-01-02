@@ -1185,30 +1185,31 @@ async def list_models(request: Request) -> Response:
 
     existing = {str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")}
     extra = []
-    for m in items:
-        if not isinstance(m, dict):
-            continue
-        mid = m.get("id")
-        if not mid or str(mid).endswith(CACHE_SUFFIXES):
-            continue
-        # 抗截断- / 流式扛截断- 只是同一真实模型的另一种传输方式，缓存统一走基础模型
-        if str(mid).startswith(("抗截断-", SEGMENTED_PREFIX)):
-            continue
-        alias = f"{mid}-缓存"
-        if alias in existing:
-            continue
-        existing.add(alias)
-        extra.append(
-            {
-                "id": alias,
-                "object": "model",
-                "created": m.get("created") or 0,
-                "owned_by": m.get("owned_by") or "gateway-cache",
-                "permission": [],
-                "root": mid,
-                "parent": mid,
-            }
-        )
+    if cache_store.enabled() and _key_cache_enabled(_tok):
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("id")
+            if not mid or str(mid).endswith(CACHE_SUFFIXES):
+                continue
+            # 抗截断- / 流式扛截断- 只是同一真实模型的另一种传输方式，缓存统一走基础模型
+            if str(mid).startswith(("抗截断-", SEGMENTED_PREFIX)):
+                continue
+            alias = f"{mid}-缓存"
+            if alias in existing:
+                continue
+            existing.add(alias)
+            extra.append(
+                {
+                    "id": alias,
+                    "object": "model",
+                    "created": m.get("created") or 0,
+                    "owned_by": m.get("owned_by") or "gateway-cache",
+                    "permission": [],
+                    "root": mid,
+                    "parent": mid,
+                }
+            )
 
     if "查询额度" not in existing:
         existing.add("查询额度")
@@ -5482,6 +5483,9 @@ async def api_token_create(request: Request) -> Any:
         expires_at = body_dict.get("expired_time")
     expire_action = body_dict.get("expire_action") or "delete"
     allow_web_search = bool(body_dict.get("allow_web_search", True))
+    allow_cache = token_store.normalize_allow_cache(
+        body_dict.get("allow_cache"), default=True
+    )
     error_cooldown = token_store.normalize_error_cooldown(
         body_dict.get("error_cooldown"), default=True
     )
@@ -5492,6 +5496,7 @@ async def api_token_create(request: Request) -> Any:
         expires_at=expires_at,
         expire_action=expire_action,
         allow_web_search=allow_web_search,
+        allow_cache=allow_cache,
         error_cooldown=error_cooldown,
         max_concurrency=body_dict.get("max_concurrency"),
         rate_limit_count=body_dict.get("rate_limit_count"),
@@ -5521,6 +5526,10 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["expire_action"] = body.get("expire_action")
     if "allow_web_search" in body and isinstance(body.get("allow_web_search"), bool):
         kwargs["allow_web_search"] = body.get("allow_web_search")
+    if "allow_cache" in body and body.get("allow_cache") is not None:
+        kwargs["allow_cache"] = token_store.normalize_allow_cache(
+            body.get("allow_cache"), default=True
+        )
     if "error_cooldown" in body and body.get("error_cooldown") is not None:
         kwargs["error_cooldown"] = token_store.normalize_error_cooldown(
             body.get("error_cooldown"), default=True
@@ -5541,7 +5550,10 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["allowed_models"] = body.get("allowed_models")
     if "reset_timer" in body:
         kwargs["reset_timer"] = bool(body.get("reset_timer"))
-    return token_store.update(token_id, **kwargs)
+    item = token_store.update(token_id, **kwargs)
+    if item and kwargs.get("allow_cache") is False:
+        _clear_cache_for_token(item)
+    return item
 
 
 @app.put("/api/token/{token_id}")
@@ -5605,6 +5617,19 @@ async def api_token_toggle_search(request: Request, token_id: int) -> Any:
     item = token_store.toggle_web_search(token_id)
     if not item:
         return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    return {"success": True, "data": item}
+
+
+@app.post("/api/token/{token_id}/toggle-cache")
+async def api_token_toggle_cache(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    item = token_store.toggle_cache(token_id)
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    if not _key_cache_enabled(item):
+        _clear_cache_for_token(item)
     return {"success": True, "data": item}
 
 
@@ -6425,6 +6450,26 @@ def _key_error_cooldown_enabled(tok: dict[str, Any] | None) -> bool:
     return token_store.normalize_error_cooldown(tok.get("error_cooldown"), default=True)
 
 
+def _key_cache_enabled(tok: dict[str, Any] | None) -> bool:
+    if tok is None:
+        return True
+    return token_store.normalize_allow_cache(tok.get("allow_cache"), default=True)
+
+
+def _clear_cache_for_token(tok: dict[str, Any] | None) -> int:
+    raw = str((tok or {}).get("key") or "").strip()
+    if not raw:
+        return 0
+    removed = 0
+    if raw.startswith("sk-"):
+        removed += cache_store.clear(api_key=raw)
+        removed += cache_store.clear(api_key=raw[3:])
+    else:
+        removed += cache_store.clear(api_key="sk-" + raw)
+        removed += cache_store.clear(api_key=raw)
+    return removed
+
+
 def _model_cooldown_remaining(model: str) -> int:
     slot = _circuit_slot(model)
     if not slot:
@@ -6616,7 +6661,7 @@ $('f').addEventListener('submit', async (e) => {
     const purposeBadge = d.purpose ? ` <span class="tag muted-badge" title="用途说明">${esc(d.purpose)}</span>` : '';
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b>${purposeBadge} <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag ${d.error_cooldown === false ? 'muted-badge' : 'info'}">${d.error_cooldown === false ? '已关闭错误冷却' : '错误过多冷却'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag info">${esc(rfText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
+        <div><b>${esc(d.name)}</b>${purposeBadge} <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag ${d.allow_cache === false ? 'muted-badge' : 'info'}">${d.allow_cache === false ? '已关闭缓存' : '响应缓存'}</span> <span class="tag ${d.error_cooldown === false ? 'muted-badge' : 'info'}">${d.error_cooldown === false ? '已关闭错误冷却' : '错误过多冷却'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag info">${esc(rfText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
         <div style="font-size:12px;color:var(--muted)">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
@@ -6726,6 +6771,7 @@ async def my_quota_api(request: Request) -> Response:
             "name": tok.get("name") or "",
             "purpose": token_store.normalize_purpose(tok.get("purpose")),
             "allow_web_search": bool(tok.get("allow_web_search", True)),
+            "allow_cache": _key_cache_enabled(tok),
             "error_cooldown": cooldown_enabled,
             "model_mode": token_store.normalize_model_mode(tok.get("model_mode")),
             "allowed_models": token_store.normalize_allowed_models(tok.get("allowed_models")),
@@ -6756,6 +6802,8 @@ async def _serve_quota_query_model(
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
     purpose = token_store.normalize_purpose((tok or {}).get("purpose"))
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    cache_enabled = _key_cache_enabled(tok)
+    cache_flag = "开启（支持 -缓存 取回上次回复）" if cache_enabled else "关闭（不保存响应缓存）"
     cooldown_enabled = _key_error_cooldown_enabled(tok)
     cooldown_flag = "开启（连续报错自动冷却5分钟）" if cooldown_enabled else "关闭（不锁定模型）"
     allowed_cnt = len(token_store.normalize_allowed_models((tok or {}).get("allowed_models")))
@@ -6795,6 +6843,7 @@ async def _serve_quota_query_model(
         *([f"- 用途说明：{purpose}"] if purpose else []),
         f"- 可用模型范围：{scope_flag}",
         f"- 联网搜索权限：{search_flag}",
+        f"- 响应缓存：{cache_flag}",
         f"- 错误过多冷却：{cooldown_flag}",
         f"- 有效期：{exp_line}",
         f"- 额度刷新：{rf_line}",
@@ -7181,9 +7230,24 @@ async def proxy(request: Request, path: str) -> Response:
         return q_resp
 
     # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
+    cache_enabled = _key_cache_enabled(_verified_tok)
     if is_chat and model:
         base = _cache_base_model(model)
         if base is not None:
+            if not cache_enabled:
+                deny_msg = "当前密钥未开启响应缓存，无法使用「-缓存」模型，请在管理后台密钥设置中开启。"
+                log_store.record(
+                    key_id=_kid,
+                    key_name=_kname,
+                    model=model,
+                    status=403,
+                    duration_ms=(time.time() - _t0) * 1000,
+                    is_cache=True,
+                    is_stream=wants_stream,
+                    error_type="cache_disabled",
+                    error_message=deny_msg,
+                )
+                return _oa_error(403, deny_msg, "permission_error")
             cached_resp = await _serve_cached_model(api_key, base, model, wants_stream)
             log_store.record(
                 key_id=_kid, key_name=_kname, model=model,
@@ -7195,7 +7259,7 @@ async def proxy(request: Request, path: str) -> Response:
             return cached_resp
 
     # ---------- 缓存重放（显式 arm，一次性；不占配额，必须在配额检查之前） ----------
-    if not wants_stream:
+    if not wants_stream and cache_enabled:
         replay = cache_store.take(api_key, model)
         if replay:
             _stats["cache_replay"] += 1
@@ -7273,6 +7337,7 @@ async def proxy(request: Request, path: str) -> Response:
                 _sse_with_ping(
                     method, url, headers, body, api_key, model, _kid, _kname, _t0,
                     error_cooldown=cooldown_enabled,
+                    allow_cache=cache_enabled,
                     on_finish=key_release,
                     display_model=(requested_model if requested_model and requested_model != model else ""),
                 ),
@@ -7313,6 +7378,7 @@ async def proxy(request: Request, path: str) -> Response:
             _newline_keepalive(
                 task, api_key, model, body, _kid, _kname, _t0,
                 error_cooldown=cooldown_enabled,
+                allow_cache=cache_enabled,
                 on_finish=_release_slow_nonstream,
             ),
             on_finish=_release_slow_nonstream,
@@ -7355,7 +7421,9 @@ async def proxy(request: Request, path: str) -> Response:
             key_release()
 
     out_body = resp.content
-    usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
+    usage = _save_from_response(
+        api_key, model, resp, body, is_stream=False, content=out_body, allow_cache=cache_enabled
+    )
     if is_chat and resp.status_code < 400 and requested_model and requested_model != model:
         out_body = _rewrite_response_model_json(out_body, requested_model)
     if is_chat and resp.status_code >= 400:
@@ -7394,11 +7462,11 @@ async def proxy(request: Request, path: str) -> Response:
 
 def _save_from_response(
     api_key: str, model: str, resp: httpx.Response, body: bytes, *,
-    is_stream: bool, content: bytes | None = None,
+    is_stream: bool, content: bytes | None = None, allow_cache: bool = True,
 ) -> dict[str, int] | None:
     """成功打到上游时记一次用量并存缓存，返回规范化 usage（拿不到返回 None）。
 
-    正文为空（纯 tool_calls、空回复）不写缓存，但 usage 仍然要返回给调用日志。
+    正文为空（纯 tool_calls、空回复）或单密钥关闭缓存时不写缓存，但 usage 仍然要返回给调用日志。
     `content` 允许传入解包后的正文（分段模型），缓存与解析都以它为准。
     """
     if resp.status_code != 200 or not model:
@@ -7410,7 +7478,7 @@ def _save_from_response(
         text, finish, usage = cache_store.extract_reply(payload)
     except Exception:
         return None
-    if text:
+    if text and allow_cache:
         try:
             cache_store.save(
                 api_key,
@@ -7434,6 +7502,7 @@ async def _newline_keepalive(
     task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
     kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
     error_cooldown: bool = True,
+    allow_cache: bool = True,
     on_finish: Callable[[], None] | None = None,
 ):
     """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
@@ -7452,7 +7521,9 @@ async def _newline_keepalive(
                 _stats["ping_sent"] += 1
                 yield b"\n"
         out = resp.content
-        usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out)
+        usage = _save_from_response(
+            api_key, model, resp, body, is_stream=False, content=out, allow_cache=allow_cache
+        )
         if resp.status_code >= 400:
             # 慢路径同样把上游错误对齐 aistudio-api 口径后再回给下游
             localized = _localize_error(out, resp.status_code)
@@ -7548,6 +7619,7 @@ async def _sse_with_ping(
     kid: str = "", kname: str = "", t0: float = 0.0,
     unwrapper: Any | None = None,
     error_cooldown: bool = True,
+    allow_cache: bool = True,
     on_finish: Callable[[], None] | None = None,
     display_model: str = "",
 ):
@@ -7700,7 +7772,7 @@ async def _sse_with_ping(
             elif outcome["kind"] in ("error", "empty") and error_cooldown:
                 _record_model_error(model, int(outcome.get("status") or 502))
             if outcome["kind"] == "ok":
-                if outcome["text"]:
+                if outcome["text"] and allow_cache:
                     try:
                         cache_store.save(
                             api_key, _cache_model_name(model), outcome["text"],
