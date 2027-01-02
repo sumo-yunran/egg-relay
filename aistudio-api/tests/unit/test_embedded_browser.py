@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from aistudio_api.api.app import app
@@ -321,6 +322,92 @@ def test_keepalive_skips_during_cooldown_and_triggers_when_due(tmp_path, monkeyp
         refresh.assert_not_awaited()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "trigger", ["定时保活", "手动抓取", "失效重拉", "空池自愈", "交互登录"]
+)
+def test_embedded_browser_cookie_sync_preserves_model_429_cooldown(
+    tmp_path, monkeypatch, trigger
+):
+    """所有内置浏览器同步触发重导 Cookie 时，只清除鉴权失效状态，保留分模型 429 冷却。"""
+    from unittest.mock import AsyncMock
+
+    from aistudio_api.infrastructure.account import cookie_parser
+
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    store = AccountStore(accounts_dir=tmp_path / f"accounts_sync_{trigger}")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="Sync u/0",
+        email="sync@example.com",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "old_sid"},
+                {"name": "SAPISID", "value": "old_sap"},
+            ]
+        },
+        auth_user="0",
+        cookie_id="cookie_sync",
+        tier="Pro",
+    )
+    rotator = AccountRotator(store)
+    stats = rotator.get_account_stats(acc.id)
+    assert stats is not None
+    now = time.time()
+    stats.auth_errors = 2
+    stats.session_expired = True
+    stats.last_session_expired = now
+    restricted_until = now + 3600
+    stats.restricted_until = restricted_until
+    stats.restricted_reason = "服务受限"
+    model_stats = stats.get_model_daily("gemini-4-neon")
+    cooldown_until = now + 16 * 3600
+    model_stats.cooldown_until = cooldown_until
+    model_stats.rate_limited = 3
+    model_stats.drip_mode = True
+
+    monkeypatch.setattr(
+        cookie_parser,
+        "probe_google_accounts_infinite",
+        AsyncMock(
+            return_value=[
+                {
+                    "auth_user": "0",
+                    "status_code": 200,
+                    "email": "sync@example.com",
+                    "tier": "Pro",
+                }
+            ]
+        ),
+    )
+    manager = EmbeddedBrowserManager()
+    res = asyncio.run(
+        manager._import_cookies_snapshot(
+            [
+                {"name": "SID", "value": "new_sid", "domain": ".google.com"},
+                {"name": "SAPISID", "value": "new_sap", "domain": ".google.com"},
+            ],
+            account_service=service,
+            rotator=rotator,
+            client=None,
+            trigger=trigger,
+        )
+    )
+
+    assert res["imported_count"] == 1
+    refreshed = rotator.get_account_stats(acc.id)
+    assert refreshed is stats
+    assert refreshed.session_expired is False
+    assert refreshed.auth_errors == 0
+    assert refreshed.last_session_expired == 0.0
+    kept = refreshed.daily_models["gemini-4-neon"]
+    assert kept.cooldown_until == cooldown_until
+    assert kept.cooldown_until - time.time() > 15 * 3600
+    assert kept.rate_limited == 3
+    assert kept.drip_mode is True
+    assert refreshed.restricted_until == restricted_until
+    assert refreshed.restricted_reason == "服务受限"
 
 
 def test_embedded_browser_http_routes(tmp_path, monkeypatch):

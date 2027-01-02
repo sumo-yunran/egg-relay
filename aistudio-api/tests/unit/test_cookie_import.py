@@ -395,10 +395,237 @@ async def test_probe_import_activates_first_account_and_registers_in_rotator(
 
     assert response.imported_count == 1
     rotator.add_account.assert_called_once_with("acc_new")
-    rotator.clear_cooldown.assert_called_once_with("acc_new")
+    rotator.clear_auth_state.assert_called_once_with("acc_new")
+    rotator.clear_cooldown.assert_not_called()
     account_service.activate_account.assert_awaited_once_with(
         "acc_new", gateway_session
     )
+
+
+def test_account_rotator_clear_auth_state_preserves_model_cooldown_and_restriction(
+    tmp_path, monkeypatch
+):
+    """clear_auth_state 仅清除鉴权失效字段，保留分模型 429 冷却与服务受限状态。"""
+    import time
+
+    from aistudio_api.application.account_rotator import AccountRotator, AccountStats
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    store = AccountStore(accounts_dir=tmp_path / "accounts_clear_auth")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="Clear Auth",
+        email="clear_auth@example.com",
+        storage_state={"cookies": [{"name": "SID", "value": "sid"}]},
+        auth_user="0",
+        cookie_id="cookie_clear_auth",
+    )
+    rotator = AccountRotator(store)
+    stats = rotator.get_account_stats(acc.id)
+    assert stats is not None
+
+    now = time.time()
+    stats.auth_errors = 3
+    stats.session_expired = True
+    stats.last_session_expired = now
+    restricted_until = now + 3600
+    stats.restricted_until = restricted_until
+    stats.restricted_reason = "服务受限"
+    model_stats = stats.get_model_daily("gemini-4-neon")
+    cooldown_until = now + 16 * 3600
+    model_stats.cooldown_until = cooldown_until
+    model_stats.rate_limited = 4
+    model_stats.drip_mode = True
+
+    assert rotator.clear_auth_state(acc.id) is True
+
+    assert stats.auth_errors == 0
+    assert stats.session_expired is False
+    assert stats.last_session_expired == 0.0
+    # 分模型 429 冷却与账号级服务受限状态必须原样保留
+    assert model_stats.cooldown_until == cooldown_until
+    assert model_stats.rate_limited == 4
+    assert model_stats.drip_mode is True
+    assert stats.restricted_until == restricted_until
+    assert stats.restricted_reason == "服务受限"
+    assert "gemini-4-neon" in stats.daily_models
+
+    # 再次调用无字段变化 -> 返回 False
+    assert rotator.clear_auth_state(acc.id) is False
+
+    # 缺失统计的账号也会被创建；无鉴权失效字段时返回 False
+    assert rotator.clear_auth_state("acc_missing") is False
+    assert "acc_missing" in rotator._stats
+
+    # AccountStats.clear_auth_state 的返回值语义
+    bare = AccountStats(account_id="bare")
+    assert bare.clear_auth_state() is False
+    bare.session_expired = True
+    assert bare.clear_auth_state() is True
+    assert bare.session_expired is False
+    assert bare.clear_auth_state() is False
+
+
+@pytest.mark.asyncio
+async def test_probe_import_preserves_model_429_cooldown_with_real_rotator(
+    tmp_path, monkeypatch
+):
+    """probe-import 重导 Cookie 只清除鉴权失效状态，保留 16 小时分模型 429 冷却。"""
+    import time
+    from unittest.mock import AsyncMock
+
+    from aistudio_api.api.routes_accounts import (
+        ProbeAndImportRequest,
+        probe_and_import,
+    )
+    from aistudio_api.api.state import RuntimeState
+    from aistudio_api.application.account_rotator import AccountRotator
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.account import cookie_parser
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    monkeypatch.setattr(settings, "persist_stats", False)
+    store = AccountStore(accounts_dir=tmp_path / "accounts_probe_cooldown")
+    svc = AccountService(store)
+    acc = svc.save_account_from_cookies(
+        name="Existing u/0",
+        email="neon@example.com",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "old_sid"},
+                {"name": "SAPISID", "value": "old_sap"},
+            ]
+        },
+        auth_user="0",
+        cookie_id="cookie_existing",
+        tier="Pro",
+    )
+    rotator = AccountRotator(store)
+    stats = rotator.get_account_stats(acc.id)
+    assert stats is not None
+    now = time.time()
+    stats.auth_errors = 2
+    stats.session_expired = True
+    stats.last_session_expired = now
+    model_stats = stats.get_model_daily("gemini-4-neon")
+    cooldown_until = now + 16 * 3600
+    model_stats.cooldown_until = cooldown_until
+    model_stats.rate_limited = 5
+    model_stats.drip_mode = True
+
+    monkeypatch.setattr(
+        cookie_parser,
+        "probe_google_accounts_infinite",
+        AsyncMock(
+            return_value=[
+                {
+                    "auth_user": "0",
+                    "status_code": 200,
+                    "email": "neon@example.com",
+                    "tier": "Pro",
+                }
+            ]
+        ),
+    )
+
+    runtime_state = RuntimeState(account_service=svc, rotator=rotator)
+    response = await probe_and_import(
+        ProbeAndImportRequest(cookies="SAPISID=refreshed_sap; SID=refreshed_sid"),
+        account_service=svc,
+        runtime_state=runtime_state,
+    )
+
+    assert response.imported_count == 1
+    assert response.accounts[0].id == acc.id
+    # 鉴权失效状态已清除，账号未被 purge，统计对象仍是同一个
+    refreshed = rotator.get_account_stats(acc.id)
+    assert refreshed is stats
+    assert refreshed.session_expired is False
+    assert refreshed.auth_errors == 0
+    assert refreshed.last_session_expired == 0.0
+    # 16 小时 gemini-4-neon 429 冷却必须原样保留
+    kept = refreshed.daily_models["gemini-4-neon"]
+    assert kept.cooldown_until == cooldown_until
+    assert kept.cooldown_until - time.time() > 15 * 3600
+    assert kept.rate_limited == 5
+    assert kept.drip_mode is True
+    assert svc.get_account(acc.id) is not None
+
+
+@pytest.mark.asyncio
+async def test_rotate_account_cookies_preserves_model_429_cooldown_with_real_rotator(
+    tmp_path, monkeypatch
+):
+    """rotate-cookies 续期只清除鉴权失效状态，保留分模型 429 冷却。"""
+    import time
+    from unittest.mock import AsyncMock
+
+    from aistudio_api.api.routes_accounts import rotate_account_cookies
+    from aistudio_api.api.state import RuntimeState
+    from aistudio_api.application.account_rotator import AccountRotator
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    monkeypatch.setattr(settings, "persist_stats", False)
+    store = AccountStore(accounts_dir=tmp_path / "accounts_rotate_cooldown")
+    svc = AccountService(store)
+    acc = svc.save_account_from_cookies(
+        name="Rotate u/0",
+        email="rotate@example.com",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "sid"},
+                {"name": "SAPISID", "value": "sap"},
+            ]
+        },
+        auth_user="0",
+        cookie_id="cookie_rotate",
+        tier="Pro",
+    )
+    rotator = AccountRotator(store)
+    stats = rotator.get_account_stats(acc.id)
+    assert stats is not None
+    now = time.time()
+    stats.auth_errors = 4
+    stats.session_expired = True
+    stats.last_session_expired = now
+    restricted_until = now + 3600
+    stats.restricted_until = restricted_until
+    stats.restricted_reason = "服务受限"
+    model_stats = stats.get_model_daily("gemini-4-neon")
+    cooldown_until = now + 16 * 3600
+    model_stats.cooldown_until = cooldown_until
+    model_stats.rate_limited = 3
+    model_stats.drip_mode = True
+
+    svc.rotate_account_cookies = AsyncMock(
+        return_value={"ok": True, "status": 200, "updated": ["__Secure-1PSIDTS"]}
+    )
+    runtime_state = RuntimeState(account_service=svc, rotator=rotator)
+
+    res = await rotate_account_cookies(
+        acc.id, account_service=svc, runtime_state=runtime_state
+    )
+
+    assert res["ok"] is True
+    svc.rotate_account_cookies.assert_awaited_once()
+    assert stats.session_expired is False
+    assert stats.auth_errors == 0
+    assert stats.last_session_expired == 0.0
+    kept = stats.daily_models["gemini-4-neon"]
+    assert kept.cooldown_until == cooldown_until
+    assert kept.cooldown_until - time.time() > 15 * 3600
+    assert kept.rate_limited == 3
+    assert kept.drip_mode is True
+    assert stats.restricted_until == restricted_until
+    assert stats.restricted_reason == "服务受限"
 
 
 def test_apply_set_cookies_and_filter_host_only():

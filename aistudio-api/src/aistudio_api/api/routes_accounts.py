@@ -430,7 +430,7 @@ async def rotate_account_cookies(
     res = await account_service.rotate_account_cookies(account_id, gateway_session)
     ok = bool(res.get("ok"))
     if ok and runtime_state.rotator:
-        runtime_state.rotator.clear_cooldown(account_id)
+        runtime_state.rotator.clear_auth_state(account_id)
     return {
         "ok": ok,
         "account_id": account_id,
@@ -881,7 +881,7 @@ async def import_cookies(
     )
     if runtime_state.rotator:
         runtime_state.rotator.add_account(account.id)
-        runtime_state.rotator.clear_cooldown(account.id)
+        runtime_state.rotator.clear_auth_state(account.id)
     gateway_session = runtime_state.client.session if runtime_state.client else None
     active_acc = account_service.get_active_account()
     if gateway_session is not None and (
@@ -1010,7 +1010,7 @@ async def probe_and_import(
     if rotator:
         for meta in metas:
             rotator.add_account(meta.id)
-            rotator.clear_cooldown(meta.id)
+            rotator.clear_auth_state(meta.id)
 
     client_obj = getattr(runtime_state, "client", None)
     from aistudio_api.application.account_orchestrator import (
@@ -1181,7 +1181,7 @@ async def import_bundle(
         rotator = getattr(runtime_state, "rotator", None)
         if rotator:
             rotator.add_account(account.id)
-            rotator.clear_cooldown(account.id)
+            rotator.clear_auth_state(account.id)
         imported_accounts.append(to_account_response(account))
     active_account = account_service.get_active_account()
     imported_ids = {account.id for account in imported_accounts}

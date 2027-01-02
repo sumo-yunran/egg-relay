@@ -851,19 +851,24 @@ class EmbeddedBrowserManager:
         )
         if rotator is not None:
             dirty_session_reset = False
+            has_clear_auth_state = hasattr(rotator, "clear_auth_state")
             for meta in metas:
                 rotator.add_account(meta.id)
-                if trigger == "定时保活":
+                if has_clear_auth_state:
+                    rotator.clear_auth_state(meta.id)
+                else:
+                    # 兼容仅实现 get_account_stats 的 mock rotator：
+                    # 仅清除鉴权失效字段，保留分模型 429 冷却与服务受限状态。
                     st = rotator.get_account_stats(meta.id)
                     if st is not None and (
-                        getattr(st, "session_expired", False)
-                        or getattr(st, "last_session_expired", 0.0)
+                        getattr(st, "auth_errors", 0) != 0
+                        or getattr(st, "session_expired", False)
+                        or getattr(st, "last_session_expired", 0.0) != 0.0
                     ):
+                        st.auth_errors = 0
                         st.session_expired = False
                         st.last_session_expired = 0.0
                         dirty_session_reset = True
-                else:
-                    rotator.clear_cooldown(meta.id)
             if dirty_session_reset and hasattr(rotator, "save_state"):
                 rotator.save_state()
 

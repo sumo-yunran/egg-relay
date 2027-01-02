@@ -473,6 +473,19 @@ class AccountStats:
                 st.rate_limited = 0
                 st.drip_mode = False
 
+    def clear_auth_state(self) -> bool:
+        """仅清除鉴权失效状态；不触碰分模型 429 冷却与服务受限状态。"""
+        changed = (
+            self.auth_errors != 0
+            or self.session_expired
+            or self.last_session_expired != 0.0
+        )
+        if changed:
+            self.auth_errors = 0
+            self.session_expired = False
+            self.last_session_expired = 0.0
+        return changed
+
     def to_dict(self) -> dict[str, object]:
         return {
             "account_id": self.account_id,
@@ -1234,6 +1247,16 @@ class AccountRotator:
         self._stats[account_id].clear_cooldown(model)
         logger.info("清除账号冷却: account=%s, model=%s", account_id, model)
         self.save_state()
+
+    def clear_auth_state(self, account_id: str) -> bool:
+        """仅清除指定账号的鉴权失效状态，保留分模型 429 冷却与服务受限状态。"""
+        if account_id not in self._stats:
+            self._stats[account_id] = AccountStats(account_id=account_id)
+        changed = self._stats[account_id].clear_auth_state()
+        if changed:
+            logger.info("清除账号鉴权失效状态: account=%s", account_id)
+            self.save_state()
+        return changed
 
     def clear_all_cooldowns(self) -> None:
         """清除全部账号的所有模型 429 锁定。"""
